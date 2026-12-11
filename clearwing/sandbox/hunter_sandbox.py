@@ -79,8 +79,12 @@ class HunterSandbox:
         default_cpus: float | None = None,
         backend: SandboxBackend | None = None,
         gvisor_runtime: str | None = None,
+        default_memory_mb: int = 4096,
     ):
         self._validate_cpu_limit(default_cpus, name="default_cpus")
+        if type(default_memory_mb) is not int or not 512 <= default_memory_mb <= 16384:
+            raise ValueError("default_memory_mb must be an integer between 512 and 16384")
+        self.default_memory_mb = default_memory_mb
         self.repo_path = os.path.abspath(repo_path)
         self.languages = languages or []
         self.sanitizers = sanitizers or ["asan", "ubsan"]
@@ -149,7 +153,7 @@ class HunterSandbox:
         if self._resolved_default_cpus is None:
             available = self.available_cpus
             if available <= 1.0:
-                limit = self.MIN_CPU_LIMIT
+                limit = min(self.MIN_CPU_LIMIT, available)
             else:
                 limit = min(self.AUTO_CPU_CAP, available - 1.0)
             self._resolved_default_cpus = limit
@@ -315,7 +319,7 @@ class HunterSandbox:
     def spawn(
         self,
         session_id: str | None = None,
-        memory_mb: int = 2048,
+        memory_mb: int | None = None,
         timeout_seconds: int = 300,
         scratch_mount: bool = True,
         variant: list[str] | None = None,
@@ -383,7 +387,7 @@ class HunterSandbox:
             policy="sourcehunt",
             isolation="enhanced" if runtime else "default",
             mounts=mounts,
-            memory_mb=memory_mb,
+            memory_mb=self.default_memory_mb if memory_mb is None else memory_mb,
             cpus=resolved_cpus,
             timeout_seconds=timeout_seconds,
             env=env,

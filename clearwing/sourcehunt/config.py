@@ -96,11 +96,19 @@ class HuntTuning:
     shard_entry_points: bool | None = None  # None = auto (deep depth)
     min_shard_rank: int = 4
     min_project_loc: int = 50_000
+    max_steps_without_progress: int = 8
     seed_corpus_sources: list[str] | None = None
     subsystem_paths: list[str] | None = None
     campaign_hint: str | None = None
     gvisor_runtime: str | None = None
     sandbox_cpus: float | None = None  # None = auto, 0 = unlimited
+    sandbox_memory_mb: int | None = None  # None = 4096 MiB
+    nday_filter_batch_size: int = 10
+    reveng_batch_size: int = 8
+    # Per-field character cap for trace-step code_snippet and note strings.
+    # A persisted step therefore retains at most twice this many characters
+    # across those fields. 0 or negative disables the cap.
+    trace_step_max_chars: int = 4096
 
 
 @dataclass(frozen=True)

@@ -48,6 +48,10 @@ logger = logging.getLogger(__name__)
 tracer = get_oi_tracer(__name__)
 
 
+class _AcceptedStreamError(RuntimeError):
+    """A failed accepted stream must not be replayed or treated as unbilled."""
+
+
 def _trace_llm_output(response: ChatResponse) -> dict[str, Any]:
     """Serialize a native response and add Phoenix/OpenInference usage fields."""
     serialized = response.to_dict() if hasattr(response, "to_dict") else repr(response)
@@ -295,10 +299,57 @@ _REASONING_EFFORT_LOW_DEFAULT_PATTERNS: tuple[str, ...] = (
 # name. Add new offenders here as they surface.
 _REASONING_CAPTURE_UNSUPPORTED_PATTERNS: tuple[str, ...] = ("gpt-5.3-codex-spark",)
 
+
 def _model_supports_reasoning_capture(model_name: str) -> bool:
     """False when *model_name* rejects reasoning-content capture (blacklist)."""
     lower = model_name.lower()
     return not any(pattern in lower for pattern in _REASONING_CAPTURE_UNSUPPORTED_PATTERNS)
+
+
+# Model families whose (vLLM) chat template defaults "thinking" ON. For these
+# the template emits <think>…</think> reasoning blocks that corrupt tool-call
+# parsing — the server answers HTTP 400 or the tool_calls come back malformed.
+# We disable it via the chat-template kwarg so the flag is honored uniformly
+# across EVERY call path (operate, sourcehunt, ranker, hunter, remediation),
+# mirroring how ``reasoning_effort`` is auto-resolved by model family above.
+# Case-insensitive substring match on the model name.
+# Some tool-capable model families default chat-template thinking on. Their
+# emitted thinking blocks can interfere with structured tool-call parsing;
+# disable that template mode independently of the reasoning-effort setting.
+_THINKING_DISABLE_PATTERNS: tuple[str, ...] = ("qwen3", "qwen-3", "glm-5.3")
+
+
+def _model_thinking_extra_body(model_name: str) -> dict[str, Any] | None:
+    """extra_body that disables chat-template "thinking" for a model family.
+
+    Returns ``None`` for models that don't need it, so the option is only sent
+    where relevant.
+    """
+    lower = model_name.lower()
+    if any(pattern in lower for pattern in _THINKING_DISABLE_PATTERNS):
+        return {"chat_template_kwargs": {"enable_thinking": False}}
+    return None
+
+
+def _merge_extra_body(
+    base: dict[str, Any] | None, override: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """Deep-merge two extra_body dicts (``override`` wins), preserving nested
+    keys such as ``chat_template_kwargs`` from both sides. Returns ``None`` when
+    both are empty so ChatOptions omits the field entirely."""
+    if not base and not override:
+        return None
+    if not base:
+        return dict(override or {})
+    if not override:
+        return dict(base)
+    merged: dict[str, Any] = dict(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = {**merged[key], **value}
+        else:
+            merged[key] = value
+    return merged
 
 
 def _model_supports_reasoning_effort(model_name: str) -> bool:
@@ -335,8 +386,7 @@ def effective_reasoning_effort(model_name: str, requested: str | None) -> str | 
         return "none" if _model_supports_reasoning_effort(model_name) else None
     if not _model_supports_reasoning_effort(model_name):
         logger.info(
-            "reasoning_effort downgraded to None: model %r rejects the parameter "
-            "(requested %r)",
+            "reasoning_effort downgraded to None: model %r rejects the parameter (requested %r)",
             model_name,
             requested,
         )
@@ -352,9 +402,7 @@ def _run_coro_sync(coro):
     raise RuntimeError("Synchronous wrapper called from a running event loop")
 
 
-def _mark_cache_prefix(
-    messages: list[ChatMessage], cache_prefix: bool
-) -> list[ChatMessage]:
+def _mark_cache_prefix(messages: list[ChatMessage], cache_prefix: bool) -> list[ChatMessage]:
     """Return the request's message list, optionally with a caching breakpoint.
 
     When *cache_prefix* is False this is the previous behaviour verbatim —
@@ -439,6 +487,10 @@ class NativeToolSpec:
     description: str
     schema: dict[str, Any]
     handler: Any
+    # Optional hook applied to model arguments before schema validation. This
+    # lets a tool normalize well-known aliases onto its advertised vocabulary.
+    # The hook receives and returns an arguments dictionary.
+    arg_coercer: Any = None
 
     async def ainvoke(self, arguments: dict[str, Any]) -> Any:
         # Provider-side structured tool calling is a generation aid, not a
@@ -447,9 +499,7 @@ class NativeToolSpec:
         # again before invoking a stateful handler.
         normalized_arguments = arguments
         properties = self.schema.get("properties")
-        if self.schema.get("additionalProperties") is False and isinstance(
-            properties, dict
-        ):
+        if self.schema.get("additionalProperties") is False and isinstance(properties, dict):
             # Tool-call adapters sometimes add explanatory annotations even
             # when the advertised schema forbids them. Preserve the existing
             # tolerant invocation contract while still validating declared
@@ -457,6 +507,9 @@ class NativeToolSpec:
             normalized_arguments = {
                 key: value for key, value in arguments.items() if key in properties
             }
+
+        if self.arg_coercer is not None:
+            normalized_arguments = self.arg_coercer(normalized_arguments)
 
         # Missing top-level arguments have historically been reported by the
         # Python handler as TypeError. Keep that contract while validating the
@@ -522,6 +575,7 @@ class AsyncLLMClient:
         rate_limit_initial_backoff_seconds: float = 1.0,
         rate_limit_max_backoff_seconds: float = 60.0,
         reasoning_effort: str | None | Literal["auto"] = "auto",
+        extra_body: dict[str, Any] | None = None,
         default_temperature: float | None = None,
         default_max_tokens: int | None = None,
         default_top_p: float | None = None,
@@ -641,6 +695,13 @@ class AsyncLLMClient:
         # every model except the blacklisted ones (see
         # _REASONING_CAPTURE_UNSUPPORTED_PATTERNS), which error if it's set.
         self.capture_reasoning_content = _model_supports_reasoning_capture(model_name)
+        # Resolve extra_body once, here, so every ChatOptions built below sends
+        # the same value regardless of call path. The model-family default
+        # (e.g. Qwen3 "thinking" disabled) is the base; any explicitly
+        # configured extra_body (from the model registry) deep-merges on top and
+        # wins. This is the single place model-specific request-body knobs are
+        # applied — keeping operate / sourcehunt / ranker / hunter consistent.
+        self.extra_body = _merge_extra_body(_model_thinking_extra_body(model_name), extra_body)
         self.rate_limit_max_retries = max(0, rate_limit_max_retries)
         self.timeout_max_retries = max(0, timeout_max_retries)
         self.rate_limit_initial_backoff_seconds = max(0.1, rate_limit_initial_backoff_seconds)
@@ -791,6 +852,10 @@ class AsyncLLMClient:
     def _is_definitely_unbilled_error(self, exc: BaseException) -> bool:
         """Return true only for provider rejections that precede generation."""
 
+        if isinstance(exc, _AcceptedStreamError):
+            return False
+        if self._is_native_http_rejection(exc):
+            return True
         if isinstance(exc, Exception) and self._is_rate_limit_error(exc):
             return True
         if self._is_unsupported_reasoning_effort_error(exc):
@@ -881,6 +946,7 @@ class AsyncLLMClient:
                 capture_reasoning_content=self.capture_reasoning_content,
                 normalize_reasoning_content=self.capture_reasoning_content,
                 reasoning_effort=self.reasoning_effort,
+                extra_body=self.extra_body,
                 prompt_cache_key=prompt_cache_key,
                 response_json_spec=(
                     _json_spec_from_model(
@@ -1031,27 +1097,44 @@ class AsyncLLMClient:
                 capture_reasoning_content=self.capture_reasoning_content,
                 normalize_reasoning_content=self.capture_reasoning_content,
                 reasoning_effort=self.reasoning_effort,
+                extra_body=self.extra_body,
                 prompt_cache_key=prompt_cache_key,
             )
             async with self._semaphore:
                 client = self._build_client(Client)
 
-                async def _consume(opts: ChatOptions) -> ChatResponse | None:
+                async def _consume(opts: ChatOptions) -> ChatResponse:
                     nonlocal dispatched
                     dispatched = True
                     stream = await client.astream_chat(self.model_name, request, opts)
-                    async for event in stream:
-                        if event.content:
-                            on_text_delta(event.content)
-                        if event.end is not None:
-                            return self._chat_response_from_stream_end(event.end)
-                    return None
+                    received_event = False
+                    try:
+                        async for event in stream:
+                            if (
+                                getattr(event, "kind", None) != "start"
+                                or event.content
+                                or event.end is not None
+                            ):
+                                received_event = True
+                            if event.content:
+                                on_text_delta(event.content)
+                            if event.end is not None:
+                                return self._chat_response_from_stream_end(event.end)
+                        raise RuntimeError("LLM stream ended without a terminal usage event")
+                    except Exception as exc:
+                        if not received_event and (
+                            self._is_native_http_rejection(exc)
+                            or self._is_definitely_unbilled_transport_error(exc)
+                        ):
+                            raise
+                        raise _AcceptedStreamError(str(exc)) from exc
 
                 try:
                     response = await self._with_retries(lambda: _consume(options))
                 except Exception as exc:
                     if (
-                        options.reasoning_effort is not None
+                        not isinstance(exc, _AcceptedStreamError)
+                        and options.reasoning_effort is not None
                         and self._is_unsupported_reasoning_effort_error(exc)
                     ):
                         logger.warning(
@@ -1063,10 +1146,7 @@ class AsyncLLMClient:
                         self.reasoning_effort = None
                         options = self._rebuild_options_without_reasoning(options)
                         response = await _consume(options)
-                    elif self._should_try_openai_http_fallback(exc) and (
-                        not (self._spend_ledger is not None and self._spend_ledger.enforcing)
-                        or self._is_definitely_unbilled_transport_error(exc)
-                    ):
+                    elif self._should_try_openai_http_fallback(exc):
                         logger.debug(
                             "Native OpenAI async stream failed for model=%s "
                             "base_url=%s; falling back to aiohttp "
@@ -1082,8 +1162,6 @@ class AsyncLLMClient:
                         )
                     else:
                         raise
-                if response is None:
-                    raise RuntimeError("LLM stream ended without a terminal usage event")
         except BaseException as exc:
             elapsed_ms = int((time.monotonic() - started) * 1000)
             self._fail_spend_call(reservation, exc, dispatched=dispatched)
@@ -1095,18 +1173,6 @@ class AsyncLLMClient:
                 self._format_exc_chain(exc),
             )
             _record_call(self.model_name, elapsed_ms, None, None, 0, ok=False)
-            if "without a terminal usage event" in str(exc) and not (
-                self._spend_ledger is not None and self._spend_ledger.enforcing
-            ):
-                return await self.achat(
-                    messages=messages,
-                    system=system,
-                    tools=tools,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    cache_prefix=cache_prefix,
-                    prompt_cache_key=prompt_cache_key,
-                )
             raise
 
         self._settle_spend_call(reservation, response)
@@ -1320,18 +1386,6 @@ class AsyncLLMClient:
         except Exception as exc:
             if not self._should_try_openai_http_fallback(exc):
                 raise
-            if (
-                self._spend_ledger is not None
-                and self._spend_ledger.enforcing
-                and not self._is_definitely_unbilled_transport_error(exc)
-            ):
-                # The failed transport may already have reached the provider.
-                # Retrying through another transport could incur a second bill;
-                # let the ledger conservatively charge this reservation instead.
-                # Exception: pre-response transport errors (connection refused,
-                # DNS, TLS, "error sending request") never generated, so the
-                # aiohttp fallback is safe even under enforcement.
-                raise
             logger.debug(
                 "Native OpenAI streaming transport failed for model=%s base_url=%s; "
                 "falling back to aiohttp chat/completions: %s",
@@ -1344,17 +1398,7 @@ class AsyncLLMClient:
     def _should_try_openai_http_fallback(self, exc: Exception) -> bool:
         if self.provider_name != "openai" or not self.base_url:
             return False
-
-        text = str(exc).lower()
-        return (
-            "web stream error" in text
-            or "web call failed" in text
-            or "error sending request" in text
-            or "http2" in text
-            or "http/2" in text
-            or "stream" in text
-            or "reqwest error" in text
-        )
+        return self._is_definitely_unbilled_transport_error(exc)
 
     async def _openai_chat_http_fallback(
         self,
@@ -1400,11 +1444,8 @@ class AsyncLLMClient:
                         )
                     try:
                         return await self._collect_openai_sse_response(resp, on_text_delta)
-                    except Exception:
-                        logger.debug(
-                            "OpenAI-compatible SSE fallback failed; retrying without streaming",
-                            exc_info=True,
-                        )
+                    except Exception as exc:
+                        raise _AcceptedStreamError(str(exc)) from exc
 
         body = self._openai_chat_request_body(request, options, stream=False)
         headers["accept"] = "application/json"
@@ -1528,6 +1569,7 @@ class AsyncLLMClient:
         # Chat/Completions SSE emits finish_reason on the terminating chunk only;
         # capture the last non-null value so we can surface it after the loop.
         stream_finish_reason: str | None = None
+        received_done = False
 
         async for raw_line in resp.content:
             line = raw_line.decode("utf-8", errors="replace").strip()
@@ -1535,6 +1577,7 @@ class AsyncLLMClient:
                 continue
             data = line[5:].strip()
             if data == "[DONE]":
+                received_done = True
                 break
             try:
                 chunk = json.loads(data)
@@ -1592,6 +1635,9 @@ class AsyncLLMClient:
                 self._merge_openai_tool_call_deltas(tool_call_parts, delta.get("tool_calls"))
                 if choice.get("finish_reason"):
                     stream_finish_reason = choice["finish_reason"]
+
+        if not (received_done or final_response or stream_finish_reason):
+            raise RuntimeError("LLM stream ended without a terminal event")
 
         if is_responses_api:
             if final_response:
@@ -1741,17 +1787,51 @@ class AsyncLLMClient:
             for _, part in sorted(tool_call_parts.items())
         ]
 
-    def _parse_openai_tool_arguments(self, value: Any) -> Any:
-        if value is None:
-            return {}
+    def _parse_openai_tool_arguments(self, value: Any) -> dict[str, Any]:
+        """Parse tool-call arguments into a JSON object (mapping).
+
+        The tool-call protocol requires ``arguments`` to be a JSON object
+        keyed by parameter name. Some providers — notably qwen3 served via
+        vLLM, and more deterministically at low temperature — occasionally
+        emit a non-object payload: a JSON array, a scalar, a bare string, or
+        truncated/invalid JSON. If such a value were stored and later replayed
+        in the conversation history, the qwen chat template evaluates
+        ``arguments.items()`` on it and the server rejects the *entire* request
+        with HTTP 400 ("Can only get item pairs from a mapping"), which aborts
+        the whole run on a later iteration rather than just the one bad call.
+        Always normalise to a mapping so a single malformed tool call cannot
+        poison every subsequent turn; a coerced ``{}`` instead surfaces through
+        the tool's own schema validation, which the agent loop can recover from.
+
+        ツール呼び出しの ``arguments`` は本来「パラメータ名→値」の JSON
+        オブジェクトである必要がある。qwen3（vLLM 提供、特に低温度で決定論的）
+        は稀に非オブジェクト（配列・スカラー・素の文字列・途中で切れた不正
+        JSON）を返すことがある。この値を会話履歴に格納して次イテレーションで
+        再送すると、qwen のチャットテンプレートが ``arguments.items()`` を評価
+        して HTTP 400（"Can only get item pairs from a mapping"）となり、その
+        一件の不正呼び出しだけでなくラン全体が後続イテレーションで異常終了
+        する。ここで常にマッピングへ正規化し、不正な単一呼び出しが以降の全
+        ターンを汚染しないようにする。``{}`` へ丸めた場合はツール自身のスキーマ
+        検証で顕在化し、エージェントループが回復できる。
+        """
+        parsed: Any = value
         if isinstance(value, str):
-            if not value:
+            if not value.strip():
                 return {}
             try:
-                return json.loads(value)
+                parsed = json.loads(value)
             except json.JSONDecodeError:
-                return value
-        return value
+                return {}
+        # Unwrap a doubly-encoded object (a JSON string that itself holds one).
+        # 二重エンコード（オブジェクトを表す JSON 文字列）を展開する。
+        if isinstance(parsed, str):
+            try:
+                parsed = json.loads(parsed)
+            except json.JSONDecodeError:
+                return {}
+        if isinstance(parsed, dict):
+            return parsed
+        return {}
 
     def _chat_response_from_stream_end(self, end: StreamEnd) -> ChatResponse:
         """Adapt a genai-pyo3 ``StreamEnd`` into a ``ChatResponse``.
@@ -1805,28 +1885,22 @@ class AsyncLLMClient:
         )
 
     async def _with_retries(self, op) -> ChatResponse:
-        """Retry *op* on rate-limit AND transient transport errors.
-
-        Transport errors (reqwest connection/send failures) never reached a
-        response, so retrying them can't double-bill — see
-        ``_is_transient_transport_error``. Both share the same backoff schedule
-        and ``rate_limit_max_retries`` cap.
-        """
+        """Retry only rate limits and definitely unbilled transport failures."""
         attempt = 0
         while True:
             try:
                 return await op()
             except Exception as exc:
+                if isinstance(exc, _AcceptedStreamError):
+                    raise
                 is_rate_limit = self._is_rate_limit_error(exc)
-                is_transport = self._is_transient_transport_error(exc)
+                is_transport = self._is_definitely_unbilled_transport_error(exc)
                 retry_limit = (
                     min(self.rate_limit_max_retries, self.timeout_max_retries)
                     if self._is_timeout_error(exc)
                     else self.rate_limit_max_retries
                 )
-                if (
-                    not is_rate_limit and not is_transport
-                ) or attempt >= retry_limit:
+                if (not is_rate_limit and not is_transport) or attempt >= retry_limit:
                     raise
 
                 delay = self._retry_delay_seconds(exc, attempt)
@@ -1860,6 +1934,11 @@ class AsyncLLMClient:
             capture_reasoning_content=options.capture_reasoning_content,
             normalize_reasoning_content=options.normalize_reasoning_content,
             reasoning_effort=None,
+            # Preserve the request-body knobs (e.g. Qwen thinking-disable) from
+            # the source options — extra_body is unrelated to reasoning_effort
+            # and must survive the rebuild. ``extra_body_json`` is None or a JSON
+            # string, both of which ChatOptions accepts back as ``extra_body``.
+            extra_body=options.extra_body_json,
             prompt_cache_key=options.prompt_cache_key,
             response_json_spec=options.response_json_spec,
         )
@@ -1878,6 +1957,17 @@ class AsyncLLMClient:
             return False
         return "400" in text or "unsupported" in text
 
+    @staticmethod
+    def _is_native_http_rejection(exc: BaseException) -> bool:
+        """Recognize genai HTTP rejections deferred until the first stream poll."""
+        return bool(
+            re.match(
+                r"^Web stream error for model '[^\n]+'\.\n"
+                r"Cause: HTTP error\.\nStatus: (?:400|401|403|404|422|429)\b",
+                str(exc),
+            )
+        )
+
     def _is_rate_limit_error(self, exc: Exception) -> bool:
         text = str(exc).lower()
         return (
@@ -1889,35 +1979,6 @@ class AsyncLLMClient:
             or "ratelimit" in text
         )
 
-    # Transport failures where the request never completed a round-trip, so the
-    # provider never generated (and never billed) — safe to retry. These come
-    # from genai-pyo3's reqwest layer ("Web call failed ... Cause: Reqwest
-    # error: error sending request ...") or a stalled/aborted stream. We match
-    # on connection-establishment / send-side phrases only; we deliberately do
-    # NOT retry generic 5xx here (those may have partially generated).
-    _TRANSPORT_ERROR_MARKERS = (
-        "error sending request",
-        "connection refused",
-        "connection reset",
-        "connection closed",
-        "connection error",
-        "broken pipe",
-        "timed out",
-        "timeout",
-        "dns error",
-        "tls",
-        "handshake",
-        "web call failed",
-        "web stream error",
-        "reqwest error",
-        "transport error",
-        "without a terminal usage event",
-    )
-
-    def _is_transient_transport_error(self, exc: Exception) -> bool:
-        text = str(exc).lower()
-        return any(marker in text for marker in self._TRANSPORT_ERROR_MARKERS)
-
     @staticmethod
     def _is_timeout_error(exc: Exception) -> bool:
         text = str(exc).lower()
@@ -1928,15 +1989,15 @@ class AsyncLLMClient:
     # the aiohttp fallback even while the spend ledger is enforcing (unlike a
     # mid-response drop, which may have already produced billable tokens).
     _PRE_RESPONSE_TRANSPORT_MARKERS = (
-        "error sending request",
         "connection refused",
-        "connection error",
         "dns error",
-        "tls",
-        "handshake",
+        "certificate verify failed",
+        "certificate verification failed",
     )
 
     def _is_definitely_unbilled_transport_error(self, exc: Exception) -> bool:
+        if isinstance(exc, _AcceptedStreamError):
+            return False
         text = str(exc).lower()
         return any(marker in text for marker in self._PRE_RESPONSE_TRANSPORT_MARKERS)
 

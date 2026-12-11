@@ -17,7 +17,7 @@ from collections.abc import Sequence
 from itertools import islice
 from typing import Any, Literal, cast
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from clearwing.core.event_payloads import ValidationResultPayload
 from clearwing.core.events import EventBus
@@ -27,6 +27,8 @@ from clearwing.reporting.safety import redact_text, redact_tree
 
 from .dynamic_verification import (
     clamp_dynamic_evidence_level,
+    run_mechanical_dynamic_probe,
+    run_poc_driven_probe,
     run_tool_assisted_verification,
 )
 from .state import (
@@ -101,8 +103,14 @@ If a PoC is provided, you MUST attempt to reproduce it. Report the exact result.
   "pro_argument": "max 200 words — strongest case FOR the vulnerability",
   "counter_argument": "max 200 words — strongest case AGAINST",
   "tie_breaker": "what single piece of evidence resolved it",
+  "tie_breaker_file": "repo-relative file the tie_breaker rests on, or null",
+  "tie_breaker_line": "1-indexed line in that file, or null",
   "duplicate_cve": null
 }
+
+If you reject (advance=false), you MUST set tie_breaker_file and \
+tie_breaker_line to the exact source location your rejection rests on; the \
+response will be rejected otherwise.
 
 A finding advances ONLY if all four axes pass, or if REAL + IMPACTFUL pass \
 and TRIGGERABLE + GENERAL have confidence >= medium with stated assumptions."""
@@ -168,10 +176,7 @@ class _AxesSchema(BaseModel):
     )
     impactful: AxisResult | None = Field(
         default=None,
-        description=(
-            "Does the bug cross a meaningful security boundary? Omit on the "
-            "quick pass."
-        ),
+        description=("Does the bug cross a meaningful security boundary? Omit on the quick pass."),
     )
     general: AxisResult | None = Field(
         default=None,
@@ -200,22 +205,44 @@ class _VerdictSchema(BaseModel):
     severity: Literal["critical", "high", "medium", "low", "info"] = Field(
         description="Validated severity of the finding."
     )
-    evidence_level: Literal[
-        "static_corroboration", "crash_reproduced", "root_cause_explained"
-    ] = Field(description="Strength of the evidence gathered during validation.")
-    pro_argument: str = Field(
-        default="", description="Strongest case FOR the vulnerability."
+    evidence_level: Literal["static_corroboration", "crash_reproduced", "root_cause_explained"] = (
+        Field(description="Strength of the evidence gathered during validation.")
     )
+    pro_argument: str = Field(default="", description="Strongest case FOR the vulnerability.")
     counter_argument: str = Field(
         default="", description="Strongest case AGAINST the vulnerability."
     )
     tie_breaker: str = Field(
         default="", description="The single piece of evidence that resolved it."
     )
+    tie_breaker_file: str | None = Field(
+        default=None,
+        description=(
+            "Repo-relative file the tie_breaker rests on. Required when rejecting "
+            "so the rejection can be located; null otherwise."
+        ),
+    )
+    tie_breaker_line: int | None = Field(
+        default=None,
+        ge=1,
+        description="1-indexed line of the tie_breaker in tie_breaker_file, or null.",
+    )
     duplicate_cve: str | None = Field(
         default=None,
         description="CVE id if this duplicates a known issue, else null.",
     )
+
+    @model_validator(mode="after")
+    def _reject_requires_tie_breaker_location(self) -> _VerdictSchema:
+        # Spec 009 §3.3: a rejection (advance=False) must anchor itself in the
+        # source so the false-reject audit can locate it. Advancing verdicts may
+        # leave the fields null. Legacy verdicts read back via ValidatorVerdict
+        # (dataclass) bypass this validator, so old checkpoints still load.
+        if not self.advance and (self.tie_breaker_file is None or self.tie_breaker_line is None):
+            raise ValueError(
+                "verdicts with advance=False must set tie_breaker_file and tie_breaker_line"
+            )
+        return self
 
     def to_verdict(self, finding_id: str) -> ValidatorVerdict:
         """Map this validated wire object to the domain ValidatorVerdict.
@@ -243,9 +270,55 @@ class _VerdictSchema(BaseModel):
             pro_argument=self.pro_argument,
             counter_argument=self.counter_argument,
             tie_breaker=self.tie_breaker,
+            tie_breaker_file=self.tie_breaker_file,
+            tie_breaker_line=self.tie_breaker_line,
             duplicate_cve=self.duplicate_cve,
             outcome="confirmed" if advance else "refuted",
         )
+
+
+# --- Mechanical fallback ----------------------------------------------------
+
+
+async def _mechanical_verification_fallback(
+    llm: AsyncLLMClient,
+    verification_tools: Sequence[NativeToolSpec],
+    finding: Finding,
+    verification: Any,
+) -> dict[str, Any] | None:
+    """Run deterministic fallbacks when the model did not reproduce a crash."""
+    if verification.qualifying_crash_calls > 0:
+        return None
+
+    product_file = str(finding.get("file") or "") or None
+    poc_probe = await run_poc_driven_probe(
+        llm, verification_tools, finding, product_file=product_file
+    )
+    smoke_probe = None
+    if not (poc_probe and poc_probe.get("qualifying_crash")):
+        smoke_probe = await run_mechanical_dynamic_probe(
+            verification_tools, finding, product_file=product_file
+        )
+    candidates = [candidate for candidate in (poc_probe, smoke_probe) if candidate]
+    mechanical_probe = next(
+        (candidate for candidate in candidates if candidate.get("qualifying_crash")), None
+    ) or next((candidate for candidate in candidates if candidate.get("completed")), None)
+
+    if verification.completed_dynamic_calls == 0 and not (
+        mechanical_probe and mechanical_probe.get("completed")
+    ):
+        raise RuntimeError(
+            "dynamic verification incomplete: no build, run, or fuzz tool completed "
+            "(model + PoC + mechanical probes)"
+        )
+    if mechanical_probe:
+        logger.info(
+            "mechanical dynamic verification for %s: crash=%s poc_driven=%s",
+            finding.get("file"),
+            mechanical_probe.get("qualifying_crash"),
+            (mechanical_probe.get("arguments") or {}).get("poc_driven", False),
+        )
+    return mechanical_probe
 
 
 # --- Validator class ---------------------------------------------------------
@@ -299,6 +372,7 @@ class Validator:
         # the typed wire object and map it to the domain verdict directly (no
         # dict round-trip). Requires a model/gateway with constrained decoding.
         verification = None
+        mechanical_probe: dict[str, Any] | None = None
         try:
             if verification_tools:
                 verification = await run_tool_assisted_verification(
@@ -311,10 +385,11 @@ class Validator:
                     product_file=str(finding.get("file") or "") or None,
                 )
                 response = verification.response
-                if verification.completed_dynamic_calls == 0:
-                    raise RuntimeError(
-                        "dynamic verification incomplete: no build, run, or fuzz tool completed"
-                    )
+                # When the model does not reproduce a host-observed crash, try a
+                # one-shot PoC followed by the deterministic sanitizer fallback.
+                mechanical_probe = await _mechanical_verification_fallback(
+                    self.llm, verification_tools, finding, verification
+                )
             else:
                 response = await self.llm.aask_text(
                     system=system_prompt,
@@ -325,10 +400,38 @@ class Validator:
             schema = _VerdictSchema.model_validate_json(response_text(response))
             verdict = schema.to_verdict(finding.get("id", "unknown"))
             if verification_tools:
-                verdict.dynamic_evidence = list(verification.evidence)
+                evidence = list(verification.evidence) if verification else []
+                qualifying_crash_calls = verification.qualifying_crash_calls if verification else 0
+                if mechanical_probe is not None:
+                    evidence.append(mechanical_probe)
+                    if mechanical_probe.get("qualifying_crash"):
+                        qualifying_crash_calls += 1
+                        # A host-observed sanitizer crash referencing the product
+                        # file is objective ground truth that the bug is REAL and
+                        # TRIGGERABLE — stronger than any model opinion. Confirm
+                        # the finding mechanically, independent of the model's
+                        # 4-axis advance decision.
+                        verdict.advance = True
+                        verdict.evidence_level = "crash_reproduced"
+                        if verdict.severity_validated is None:
+                            verdict.severity_validated = finding.get("severity")
+                        for _axis_name in ("real", "triggerable", "impactful"):
+                            _ax = getattr(verdict.axes, _axis_name, None)
+                            if _ax is not None and not _ax.passed:
+                                _ax.passed = True
+                                if not _ax.rationale:
+                                    _ax.rationale = (
+                                        "Host-observed sanitizer crash reproduced "
+                                        "the defect mechanically."
+                                    )
+                        verdict.tie_breaker = (
+                            "Mechanical PoC probe reproduced a host-observed "
+                            "sanitizer crash in the product file. " + verdict.tie_breaker
+                        ).strip()
+                verdict.dynamic_evidence = evidence
                 clamped = clamp_dynamic_evidence_level(
                     verdict.evidence_level,
-                    qualifying_crash_calls=verification.qualifying_crash_calls,
+                    qualifying_crash_calls=qualifying_crash_calls,
                 )
                 if clamped != verdict.evidence_level:
                     verdict.evidence_level = clamped
@@ -344,13 +447,15 @@ class Validator:
             if verification is not None:
                 verdict.dynamic_evidence = list(verification.evidence)
 
-        EventBus().emit_validation_result(ValidationResultPayload(
-            finding_id=verdict.finding_id,
-            axes={name: ar.passed for name, ar in verdict.axes.items()},
-            advance=verdict.advance,
-            severity=verdict.severity_validated,
-            evidence_level=verdict.evidence_level,
-        ))
+        EventBus().emit_validation_result(
+            ValidationResultPayload(
+                finding_id=verdict.finding_id,
+                axes={name: ar.passed for name, ar in verdict.axes.items()},
+                advance=verdict.advance,
+                severity=verdict.severity_validated,
+                evidence_level=verdict.evidence_level,
+            )
+        )
 
         return verdict
 
@@ -396,9 +501,7 @@ class Validator:
         total_chars = 0
         for start, end in islice(windows, 6):
             header = f"--- lines {start}-{end} ---"
-            body = "\n".join(
-                f"{n:5d}: {lines[n - 1]}" for n in range(start, end + 1)
-            )
+            body = "\n".join(f"{n:5d}: {lines[n - 1]}" for n in range(start, end + 1))
             chunk = f"{header}\n{body}"
             total_chars += len(chunk)
             if total_chars > 12000 and excerpts:
@@ -436,7 +539,8 @@ class Validator:
         return ordered
 
     def _merge_windows(
-        self, windows: list[tuple[int, int]],
+        self,
+        windows: list[tuple[int, int]],
     ) -> list[tuple[int, int]]:
         if not windows:
             return []
@@ -450,7 +554,9 @@ class Validator:
         return merged
 
     def _error_verdict(
-        self, finding: Finding, reason: str,
+        self,
+        finding: Finding,
+        reason: str,
     ) -> ValidatorVerdict:
         return ValidatorVerdict(
             finding_id=finding.get("id", "unknown"),
@@ -476,7 +582,10 @@ class Validator:
 
         temp_v = Verifier(self.llm)
         return await temp_v.arun_patch_oracle(
-            finding, file_content, sandbox, rerun_poc,
+            finding,
+            file_content,
+            sandbox,
+            rerun_poc,
         )
 
 
@@ -509,6 +618,8 @@ def apply_validator_verdict(
     finding["verifier_pro_argument"] = verdict.pro_argument
     finding["verifier_counter_argument"] = verdict.counter_argument
     finding["verifier_tie_breaker"] = verdict.tie_breaker
+    finding["verifier_tie_breaker_file"] = verdict.tie_breaker_file
+    finding["verifier_tie_breaker_line"] = verdict.tie_breaker_line
     finding["verifier_session_id"] = session_id
     finding["validation_mode"] = "v2"
 

@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import pytest
 
+from clearwing.sourcehunt.callgraph import CallGraph
 from clearwing.sourcehunt.preprocessor import (
     Preprocessor,
     PreprocessResult,
@@ -34,6 +36,7 @@ def test_preprocessor_does_not_read_checked_in_symlink_outside_repository(tmp_pa
     assert "safe.py" in paths
     assert "leak.py" not in paths
     assert all("outside.py" not in finding.file_path for finding in result.static_findings)
+
 
 FIXTURE_C_PROPAGATION = Path(__file__).parent / "fixtures" / "vuln_samples" / "c_propagation"
 FIXTURE_PY_SQLI = Path(__file__).parent / "fixtures" / "vuln_samples" / "py_sqli"
@@ -276,6 +279,40 @@ class TestPreprocessorErrorPaths:
             Preprocessor(repo_url="not-a-real-thing").run()
 
 
+def test_large_repo_decouples_repository_callgraph_from_subsystem_taint(monkeypatch):
+    monkeypatch.setattr(Preprocessor, "_LARGE_REPO_HEAVY_ANALYSIS_DISABLE_THRESHOLD", 1)
+    callgraph_builder = MagicMock()
+    callgraph_builder.available = True
+    callgraph_builder.build.return_value = CallGraph()
+    taint_analyzer = MagicMock()
+    taint_analyzer.available = True
+    taint_analyzer.analyze_repo.return_value = MagicMock(paths=[])
+
+    with (
+        patch(
+            "clearwing.sourcehunt.preprocessor.CallGraphBuilder",
+            return_value=callgraph_builder,
+        ),
+        patch(
+            "clearwing.sourcehunt.preprocessor.TaintAnalyzer",
+            return_value=taint_analyzer,
+        ),
+    ):
+        Preprocessor(
+            repo_url=str(FIXTURE_C_PROPAGATION),
+            local_path=str(FIXTURE_C_PROPAGATION),
+            build_callgraph=True,
+            run_taint=True,
+            subsystem_paths=["src/codec_a.c"],
+        ).run()
+
+    callgraph_builder.build.assert_called_once_with(str(FIXTURE_C_PROPAGATION))
+    taint_analyzer.analyze_repo.assert_called_once_with(
+        str(FIXTURE_C_PROPAGATION),
+        files=[str(FIXTURE_C_PROPAGATION / "src/codec_a.c")],
+    )
+
+
 class TestIsGitUrl:
     def test_https(self):
         assert Preprocessor._is_git_url("https://github.com/foo/bar")
@@ -343,9 +380,8 @@ class TestPreprocessorClonePath:
             p.cleanup()
 
         assert result.file_targets, (
-            "file_targets is empty — the clone tempdir was GC'd before "
-            "the file walk ran."
+            "file_targets is empty — the clone tempdir was GC'd before the file walk ran."
         )
-        assert any(
-            ft.get("path") == "pkg/mod.py" for ft in result.file_targets
-        ), f"expected pkg/mod.py in file_targets, got {[ft.get('path') for ft in result.file_targets]}"
+        assert any(ft.get("path") == "pkg/mod.py" for ft in result.file_targets), (
+            f"expected pkg/mod.py in file_targets, got {[ft.get('path') for ft in result.file_targets]}"
+        )

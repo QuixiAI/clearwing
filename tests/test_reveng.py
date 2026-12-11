@@ -4,15 +4,14 @@ from __future__ import annotations
 
 import struct
 import tempfile
-from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from clearwing.sourcehunt.reveng import RevengPipeline, RevengResult
 from clearwing.sourcehunt.reveng_decompiler import (
-    DecompiledFunction,
     DecompilationResult,
+    DecompiledFunction,
     RevengSandbox,
     StaticAnalysisResult,
     format_static_summary,
@@ -21,10 +20,8 @@ from clearwing.sourcehunt.reveng_decompiler import (
 from clearwing.sourcehunt.reveng_reconstructor import (
     ReconstructedSource,
     ReconstructionResult,
-    ReconstructionValidation,
     RevengReconstructor,
 )
-
 
 # --- Dataclass defaults tests ------------------------------------------------
 
@@ -198,13 +195,15 @@ class TestRevengReconstructor:
 
         reconstructor = RevengReconstructor(mock_llm)
         decompilation = DecompilationResult(
-            functions=[DecompiledFunction(
-                name="FUN_00401234",
-                address=0x401234,
-                decompiled_c="void FUN_00401234(char *param1) {}",
-                size=100,
-                calls=["strlen"],
-            )],
+            functions=[
+                DecompiledFunction(
+                    name="FUN_00401234",
+                    address=0x401234,
+                    decompiled_c="void FUN_00401234(char *param1) {}",
+                    size=100,
+                    calls=["strlen"],
+                )
+            ],
             total_functions=1,
         )
         static_info = StaticAnalysisResult(file_type="ELF")
@@ -219,7 +218,8 @@ class TestRevengReconstructor:
         mock_llm = AsyncMock()
         reconstructor = RevengReconstructor(mock_llm)
         result = await reconstructor.areconstruct(
-            DecompilationResult(), StaticAnalysisResult(),
+            DecompilationResult(),
+            StaticAnalysisResult(),
         )
         assert result.reconstructed_count == 0
         assert result.sources == []
@@ -231,15 +231,18 @@ class TestRevengReconstructor:
 
         reconstructor = RevengReconstructor(mock_llm)
         decompilation = DecompilationResult(
-            functions=[DecompiledFunction(
-                name="FUN_00401234",
-                decompiled_c="void FUN_00401234() { return; }",
-            )],
+            functions=[
+                DecompiledFunction(
+                    name="FUN_00401234",
+                    decompiled_c="void FUN_00401234() { return; }",
+                )
+            ],
             total_functions=1,
         )
 
         result = await reconstructor.areconstruct(
-            decompilation, StaticAnalysisResult(),
+            decompilation,
+            StaticAnalysisResult(),
         )
         assert result.reconstructed_count == 1
         assert result.sources[0].original_name == "FUN_00401234"
@@ -259,12 +262,42 @@ class TestRevengReconstructor:
             for i in range(20)
         ]
         decompilation = DecompilationResult(
-            functions=functions, total_functions=20,
+            functions=functions,
+            total_functions=20,
         )
 
         await reconstructor.areconstruct(decompilation, StaticAnalysisResult())
         # 20 functions / batch_size 8 = 3 LLM calls
         assert mock_llm.aask_text.call_count == 3
+
+    @pytest.mark.asyncio
+    async def test_custom_batch_size_respected(self):
+        mock_llm = AsyncMock()
+        mock_response = MagicMock()
+        mock_response.first_text = "[]"
+        mock_llm.aask_text = AsyncMock(return_value=mock_response)
+
+        reconstructor = RevengReconstructor(mock_llm, batch_size=4)
+        functions = [
+            DecompiledFunction(name=f"FUN_{i:08x}", decompiled_c=f"void f{i}() {{}}")
+            for i in range(10)
+        ]
+        decompilation = DecompilationResult(
+            functions=functions,
+            total_functions=10,
+        )
+
+        await reconstructor.areconstruct(decompilation, StaticAnalysisResult())
+        # 10 functions / batch_size 4 = 3 LLM calls (4+4+2)
+        assert mock_llm.aask_text.call_count == 3
+
+    def test_batch_size_zero_raises(self):
+        with pytest.raises(ValueError, match="batch_size must be >= 1"):
+            RevengReconstructor(AsyncMock(), batch_size=0)
+
+    def test_batch_size_negative_raises(self):
+        with pytest.raises(ValueError, match="batch_size must be >= 1"):
+            RevengReconstructor(AsyncMock(), batch_size=-1)
 
 
 # --- RevengPipeline tests ----------------------------------------------------
@@ -295,6 +328,7 @@ class TestRevengPipeline:
 
     def test_reveng_hunt_prompt_has_placeholders(self):
         from clearwing.sourcehunt.reveng import REVENG_HUNT_PROMPT
+
         assert "{project_name}" in REVENG_HUNT_PROMPT
         assert "{binary_name}" in REVENG_HUNT_PROMPT
         assert "{arch}" in REVENG_HUNT_PROMPT
@@ -307,10 +341,12 @@ class TestRevengPipeline:
 class TestHunterSpecialist:
     def test_reveng_in_specialist_prompts(self):
         from clearwing.sourcehunt.hunter import _SPECIALIST_PROMPTS
+
         assert "reveng" in _SPECIALIST_PROMPTS
 
     def test_reveng_in_deep_specialist_focus(self):
         from clearwing.sourcehunt.hunter import _DEEP_SPECIALIST_FOCUS
+
         assert "reveng" in _DEEP_SPECIALIST_FOCUS
         assert "binary" in _DEEP_SPECIALIST_FOCUS["reveng"].lower()
 
@@ -321,6 +357,7 @@ class TestHunterSpecialist:
 class TestRevengCLI:
     def test_reveng_flag(self):
         import argparse
+
         from clearwing.ui.commands import sourcehunt
 
         parser = argparse.ArgumentParser()
@@ -331,6 +368,7 @@ class TestRevengCLI:
 
     def test_arch_flag(self):
         import argparse
+
         from clearwing.ui.commands import sourcehunt
 
         parser = argparse.ArgumentParser()
@@ -341,6 +379,7 @@ class TestRevengCLI:
 
     def test_arch_default(self):
         import argparse
+
         from clearwing.ui.commands import sourcehunt
 
         parser = argparse.ArgumentParser()
@@ -351,18 +390,26 @@ class TestRevengCLI:
 
     def test_reveng_budget_flag(self):
         import argparse
+
         from clearwing.ui.commands import sourcehunt
 
         parser = argparse.ArgumentParser()
         subs = parser.add_subparsers()
         sourcehunt.add_parser(subs)
-        args = parser.parse_args([
-            "sourcehunt", "repo", "--reveng", "--reveng-budget", "campaign",
-        ])
+        args = parser.parse_args(
+            [
+                "sourcehunt",
+                "repo",
+                "--reveng",
+                "--reveng-budget",
+                "campaign",
+            ]
+        )
         assert args.reveng_budget == "campaign"
 
     def test_reveng_budget_default(self):
         import argparse
+
         from clearwing.ui.commands import sourcehunt
 
         parser = argparse.ArgumentParser()

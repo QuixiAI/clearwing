@@ -278,9 +278,7 @@ def _count_imports_by(
             if gitignore and gitignore.matches_file(other):
                 continue
             try:
-                safe_other = resolve_repo_file(
-                    repo_path, os.path.relpath(other, repo_path)
-                )
+                safe_other = resolve_repo_file(repo_path, os.path.relpath(other, repo_path))
                 if safe_other is None:
                     continue
                 if safe_other.stat().st_size > SourceAnalyzer.MAX_FILE_SIZE:
@@ -325,6 +323,8 @@ class Preprocessor:
         max_imports_by_files: int = 1000,  # cap the imports_by walk
         respect_gitignore: bool = False,
         subsystem_paths: list[str] | None = None,
+        detect_sink_classes: bool = False,  # recursive: semantic sink-class tags
+        force_full_analysis: bool = False,  # recursive: never disable heavy analysis
     ):
         self.repo_url = repo_url
         self.branch = branch
@@ -338,6 +338,8 @@ class Preprocessor:
         self.max_imports_by_files = max_imports_by_files
         self.respect_gitignore = respect_gitignore
         self.subsystem_paths = subsystem_paths or []
+        self.detect_sink_classes = detect_sink_classes
+        self.force_full_analysis = force_full_analysis
         self._analyzer: SourceAnalyzer | None = None
         self._cloner: SourceAnalyzer | None = None
 
@@ -374,8 +376,17 @@ class Preprocessor:
         source_files = list(self._analyzer._iter_source_files(repo_path))
         logger.info("Preprocessor: found %d source files", len(source_files))
         imports_by_budget = self.max_imports_by_files
-        large_repo = len(source_files) > self._LARGE_REPO_HEAVY_ANALYSIS_DISABLE_THRESHOLD
-        if len(source_files) > self._LARGE_REPO_IMPORTS_BY_DISABLE_THRESHOLD:
+        # Recursive SourceHunt has no budget, so it never disables heavy analysis
+        # (callgraph/reachability/taint/imports_by) even on large repos — this is
+        # what revives the reachability axis and completes semantic detection.
+        large_repo = (
+            len(source_files) > self._LARGE_REPO_HEAVY_ANALYSIS_DISABLE_THRESHOLD
+            and not self.force_full_analysis
+        )
+        if (
+            not self.force_full_analysis
+            and len(source_files) > self._LARGE_REPO_IMPORTS_BY_DISABLE_THRESHOLD
+        ):
             imports_by_budget = 0
             logger.info(
                 "Large repo detected (%d source files); skipping imports_by scans",
@@ -384,38 +395,22 @@ class Preprocessor:
         build_callgraph = self.build_callgraph
         propagate_reachability = self.propagate_reachability
         run_taint = self.run_taint
-        callgraph_seed_files: list[str] | None = None
+        taint_seed_files: list[str] | None = None
         if large_repo:
             if build_callgraph or propagate_reachability:
-                if self.subsystem_paths:
-                    seed = self._expand_subsystem_files(repo_path, self.subsystem_paths)
-                    if seed:
-                        logger.info(
-                            "Large repo (%d files); seeding callgraph from %d subsystem files",
-                            len(source_files),
-                            len(seed),
-                        )
-                        callgraph_seed_files = seed
-                    else:
-                        logger.info(
-                            "Large repo detected (%d source files); skipping callgraph/reachability",
-                            len(source_files),
-                        )
-                        build_callgraph = False
-                        propagate_reachability = False
-                else:
-                    logger.info(
-                        "Large repo detected (%d source files); skipping callgraph/reachability",
-                        len(source_files),
-                    )
-                    build_callgraph = False
-                    propagate_reachability = False
+                logger.info(
+                    "Large repo (%d files); building repository-wide callgraph "
+                    "across parser-supported non-vendor files",
+                    len(source_files),
+                )
             if run_taint:
-                if self.subsystem_paths and callgraph_seed_files:
+                if self.subsystem_paths:
+                    taint_seed_files = self._expand_subsystem_files(repo_path, self.subsystem_paths)
+                if taint_seed_files:
                     logger.info(
                         "Large repo (%d files); seeding taint analysis from %d subsystem files",
                         len(source_files),
-                        len(callgraph_seed_files),
+                        len(taint_seed_files),
                     )
                 else:
                     logger.info(
@@ -432,10 +427,13 @@ class Preprocessor:
             if (_i + 1) % _update_every == 0 and (_i + 1) < _total:
                 logger.info(
                     "Preprocessor: enumerating  %d/%d files  found=%d",
-                    _i + 1, _total, len(file_targets),
+                    _i + 1,
+                    _total,
+                    len(file_targets),
                 )
                 _emit_preprocess_progress(
-                    repo_path, 0.2 + 0.4 * (_i + 1) / _total,
+                    repo_path,
+                    0.2 + 0.4 * (_i + 1) / _total,
                     f"enumerating {_i + 1}/{_total} files",
                 )
             ext = Path(abs_path).suffix.lower()
@@ -455,6 +453,24 @@ class Preprocessor:
             tags: list[FileTag] = []
             if self.tag_files:
                 tags = _tag_file(rel_path, content_sample)
+
+            # Recursive SourceHunt: semantic sink-class detection (改修2). Reads
+            # the full file (capped) so compound patterns spanning the file are
+            # seen, appends sink-class tags, and records suspected_mechanisms
+            # for the tag-driven ranker. Off by default → legacy unaffected.
+            sink_mechanisms: list[str] = []
+            if self.detect_sink_classes and self.tag_files:
+                from .sink_class_detectors import detect_sink_classes as _detect_sinks
+
+                try:
+                    with open(abs_path, encoding="utf-8", errors="ignore") as _sf:
+                        _full = _sf.read(4_000_000)
+                except OSError:
+                    _full = content_sample
+                for _hit in _detect_sinks(rel_path, _full):
+                    if _hit.tag not in tags:
+                        tags.append(_hit.tag)  # type: ignore[arg-type]
+                    sink_mechanisms.append(_hit.suspected_mechanism)
 
             defines_constants = _file_defines_constants(content_sample, language)
 
@@ -480,6 +496,7 @@ class Preprocessor:
                 "static_hint": per_file_hints.get(abs_path, 0),
                 "semgrep_hint": 0,  # v0.2 fills in
                 "taint_hits": 0,  # v0.4: taint analyzer fills in
+                "sink_classes": sink_mechanisms,  # recursive: semantic detectors
                 "imports_by": imports_by,
                 "transitive_callers": 0,  # v0.2 fills in
                 "defines_constants": defines_constants,
@@ -497,7 +514,7 @@ class Preprocessor:
             try:
                 builder = CallGraphBuilder()
                 if builder.available:
-                    callgraph = builder.build(repo_path, files=callgraph_seed_files)
+                    callgraph = builder.build(repo_path)
                     self._populate_callgraph_signals(file_targets, callgraph)
                 else:
                     logger.info("tree-sitter grammars not available; callgraph skipped")
@@ -547,9 +564,7 @@ class Preprocessor:
             try:
                 analyzer = TaintAnalyzer()
                 if analyzer.available:
-                    taint_result = analyzer.analyze_repo(
-                        repo_path, files=callgraph_seed_files
-                    )
+                    taint_result = analyzer.analyze_repo(repo_path, files=taint_seed_files)
                     taint_paths = taint_result.paths
                     self._apply_taint_signals(file_targets, taint_paths)
                 else:
@@ -617,6 +632,7 @@ class Preprocessor:
     def _expand_subsystem_files(self, repo_path: str, subsystem_paths: list[str]) -> list[str]:
         """Return absolute paths to source files under the given subsystem paths."""
         from clearwing.sourcehunt.callgraph import _LANG_EXT_MAP
+
         result: list[str] = []
         for sp in subsystem_paths:
             requested = os.path.relpath(sp, repo_path) if os.path.isabs(sp) else sp

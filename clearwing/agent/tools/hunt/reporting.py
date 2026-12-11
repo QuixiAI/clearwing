@@ -164,13 +164,45 @@ class RecordFindingInput(ToolInputModel):
     algorithm: str = ""
     crypto_attack_class: str = ""
     key_material_exposed: str = ""
-    trace: CompatibilityTraceInput | str | None = Field(
+    trace: CompatibilityTraceInput | list[CompatibilityTraceStepInput] | str | None = Field(
         default=None,
         description=(
-            "Optional compatibility dataflow trace. Steps streamed via "
-            "record_trace_step are authoritative and automatically persisted on the finding."
+            'Optional compatibility dataflow trace, as {"steps": [...]} or a '
+            "bare list of steps. Steps streamed via record_trace_step are "
+            "authoritative and automatically persisted on the finding."
         ),
     )
+
+
+def _cap_trace_strings(code_snippet: str, note: str, cap: int) -> tuple[str, str, bool, int]:
+    """Cap each trace-step text field. Return values include combined original size."""
+    if not cap or cap <= 0:
+        return code_snippet, note, False, 0
+    orig_chars = len(code_snippet) + len(note)
+    truncated = False
+    if len(code_snippet) > cap:
+        code_snippet = code_snippet[:cap]
+        truncated = True
+    if len(note) > cap:
+        note = note[:cap]
+        truncated = True
+    return code_snippet, note, truncated, (orig_chars if truncated else 0)
+
+
+def _build_capped_trace_step(step: dict, cap: int) -> TraceStep:
+    """Build a TraceStep from an inline trace dict, capping snippet/note."""
+    data = dict(step)
+    snippet, note, truncated, orig_chars = _cap_trace_strings(
+        str(data.get("code_snippet", "") or ""),
+        str(data.get("note", "") or ""),
+        cap,
+    )
+    data["code_snippet"] = snippet
+    data["note"] = note
+    if truncated:
+        data["truncated"] = True
+        data["original_chars"] = orig_chars
+    return TraceStep(**data)
 
 
 def build_reporting_tools(ctx: HunterContext) -> list:
@@ -208,20 +240,27 @@ def build_reporting_tools(ctx: HunterContext) -> list:
                 f"File '{file}' has not been read yet. Call read_source_file first.",
             )
         ranges = ctx.read_ranges.get(file, [])
-        if ctx.agent_mode != "deep" and ranges and not any(
-            start <= line <= end for start, end in ranges
+        if (
+            ctx.agent_mode != "deep"
+            and ranges
+            and not any(start <= line <= end for start, end in ranges)
         ):
             return _tool_error(
                 "UNREAD_TRACE_SOURCE",
                 f"Line {line} of '{file}' has not been read yet. "
                 "Call read_source_file for that range first.",
             )
+        code_snippet, note, truncated, orig_chars = _cap_trace_strings(
+            code_snippet, note, ctx.trace_step_max_chars
+        )
         step = TraceStep(
             file=file,
             line=line,
             function=function,
             code_snippet=code_snippet,
             note=note,
+            truncated=truncated,
+            original_chars=orig_chars,
         )
         ctx.trace_steps.append(step)
         n = len(ctx.trace_steps)
@@ -264,7 +303,7 @@ def build_reporting_tools(ctx: HunterContext) -> list:
         algorithm: str = "",
         crypto_attack_class: str = "",
         key_material_exposed: str = "",
-        trace: dict | str | None = None,
+        trace: dict | list | str | None = None,
         **_: object,
     ) -> str:
         """Record a finding into the hunter's state.
@@ -308,12 +347,19 @@ def build_reporting_tools(ctx: HunterContext) -> list:
                 return _tool_error("INVALID_TRACE_JSON", f"Invalid trace JSON ({exc}).")
         else:
             normalized_trace = trace
+        # Some models emit the trace as a bare list of steps instead of the
+        # documented {"steps": [...]} object. Accept that shape too.
+        if isinstance(normalized_trace, list):
+            normalized_trace = {"steps": normalized_trace}
         explicit_steps = normalized_trace.get("steps", []) if normalized_trace else []
         try:
             authoritative_steps = (
                 list(ctx.trace_steps)
                 if ctx.trace_steps
-                else [TraceStep(**step) for step in explicit_steps]
+                else [
+                    _build_capped_trace_step(step, ctx.trace_step_max_chars)
+                    for step in explicit_steps
+                ]
             )
             if not authoritative_steps:
                 return _tool_error(

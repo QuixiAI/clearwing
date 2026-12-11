@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 import uuid
 from collections.abc import Callable
@@ -116,11 +117,17 @@ class OperatorAgent:
         result = operator.run()
     """
 
+    # How many times to push back on a GOALS_COMPLETE that no real recon backs
+    # before giving up and accepting it (avoids an infinite nudge loop against a
+    # model that will not emit a scan tool call).
+    _SCAN_GATE_MAX_NUDGES = 2
+
     def __init__(self, config: OperatorConfig):
         self.config = config
         self._turns = 0
         self._progress: list[str] = []
         self._escalated = False
+        self._scan_gate_nudges = 0
 
     def run(self) -> OperatorResult:
         """Run the operator loop to completion (sync wrapper over :meth:`arun`)."""
@@ -231,6 +238,26 @@ class OperatorAgent:
                 decision = await self._adecide_next(operator_llm, agent_response)
 
                 if decision.startswith("GOALS_COMPLETE"):
+                    # Scan gate: a local model sometimes narrates scan results it
+                    # never obtained (it describes nmap output without emitting the
+                    # kali_execute/scan tool call), then declares completion with an
+                    # empty state. Refuse an unbacked GOALS_COMPLETE a bounded number
+                    # of times and force a real scan-tool call first.
+                    if (
+                        not self._has_real_recon(graph, config)
+                        and self._scan_gate_nudges < self._SCAN_GATE_MAX_NUDGES
+                    ):
+                        self._scan_gate_nudges += 1
+                        nudge = (
+                            "You reported GOALS_COMPLETE, but no scan tool has actually run "
+                            "— there are no ports, services, or findings in state. Do NOT "
+                            "describe results you did not obtain. Call the real scan tool now "
+                            "(e.g. kali_execute with an nmap command, or scan_ports) and wait "
+                            "for its actual output before concluding."
+                        )
+                        self._emit("operator", nudge)
+                        input_msg = {"messages": [{"role": "user", "content": nudge}]}
+                        continue
                     return self._build_result(graph, config, start, "completed")
 
                 if decision.startswith("ESCALATE:"):
@@ -376,10 +403,75 @@ class OperatorAgent:
             from clearwing.llm.native import response_text
 
             response = await operator_llm.aask_text(system=system, user=user)
-            return response_text(response).strip()
+            return self._normalize_decision(response_text(response))
         except Exception as e:
             logger.error("Operator LLM error: %s", e)
             return "Continue with the next goal."
+
+    @staticmethod
+    def _normalize_decision(text: str) -> str:
+        """Reduce a verbose operator-LLM reply to a clean control sentinel.
+
+        The turn loop dispatches on ``decision.startswith("GOALS_COMPLETE")``
+        and ``decision.startswith("ESCALATE:")``. Smaller/local models (e.g. the
+        qwen operator) frequently wrap the required sentinel in surrounding prose
+        instead of emitting it verbatim at the start ("All goals are done.\\n
+        GOALS_COMPLETE"). Without normalization those replies miss the
+        ``startswith`` checks and the operator loops until max_turns, burning
+        cost with no convergence. Collapse such replies back to the bare sentinel;
+        leave a genuine next-instruction untouched.
+        """
+        stripped = (text or "").strip()
+        if not stripped:
+            return stripped
+        # Fast path: already a clean sentinel.
+        if stripped.startswith("GOALS_COMPLETE") or stripped.startswith("ESCALATE:"):
+            return stripped
+
+        lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+        # ESCALATE takes precedence: a real question for the user must not be
+        # swallowed by an incidental completion mention. The sentinel carries a
+        # colon, so match "ESCALATE:" and keep the trailing question.
+        for ln in lines:
+            idx = ln.find("ESCALATE:")
+            if idx != -1:
+                question = ln[idx + len("ESCALATE:") :].strip().lstrip("*-`> ").strip()
+                if question:
+                    return f"ESCALATE: {question}"
+        # GOALS_COMPLETE: accept a line that is the sentinel, optionally led by
+        # list/quote markup and trailed by punctuation or prose; prefer the last
+        # such line and guard against explicit negations ("not GOALS_COMPLETE").
+        for ln in reversed(lines):
+            if (
+                re.match(r"^[\*\-\s>`]*GOALS_COMPLETE\b", ln)
+                and "not goals_complete" not in ln.lower()
+            ):
+                return "GOALS_COMPLETE"
+        return stripped
+
+    def _has_real_recon(self, graph, config: dict) -> bool:
+        """True if graph state shows a real scan/recon tool actually produced output.
+
+        These keys are populated only by genuine tool results: open_ports
+        (scan_ports), services (detect_services), vulnerabilities
+        (scan_vulnerabilities / record_finding / parsed kali nmap output),
+        exploit_results, or os_info (detect_os). All empty means nothing real was
+        executed and a GOALS_COMPLETE is narration, not a backed conclusion. Fails
+        open (returns True) if state can't be read, so the gate never stalls a run
+        on an introspection error.
+        """
+        try:
+            state = graph.get_state(config)
+            sv = state.values if hasattr(state, "values") else {}
+        except Exception:
+            return True
+        return bool(
+            sv.get("open_ports")
+            or sv.get("services")
+            or sv.get("vulnerabilities")
+            or sv.get("exploit_results")
+            or sv.get("os_info")
+        )
 
     def _build_result(
         self,

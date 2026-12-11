@@ -76,6 +76,11 @@ class KnowledgeGraph:
         "key_material",
         "certificate",
         "kdf_config",
+        # v0.5: attack-surface entities
+        "domain",
+        "subdomain",
+        "url",
+        "technology",
     )
     RELATIONSHIP_TYPES = (
         "HAS_PORT",
@@ -97,6 +102,11 @@ class KnowledgeGraph:
         "AUTHENTICATES_WITH",
         "PRESENTS_CERT",
         "VULNERABLE_TO",
+        # v0.5: attack-surface relationships
+        "HAS_SUBDOMAIN",
+        "RESOLVES_TO",
+        "HAS_URL",
+        "RUNS_TECH",
     )
 
     def __init__(
@@ -279,7 +289,9 @@ class KnowledgeGraph:
     def _query_crypto(self, q: str, original: str) -> str | None:
         if "algorithms for" in q:
             proto_name = _extract_after(original, "algorithms for")
-            proto_id = f"protocol:{proto_name}" if not proto_name.startswith("protocol:") else proto_name
+            proto_id = (
+                f"protocol:{proto_name}" if not proto_name.startswith("protocol:") else proto_name
+            )
             neighbors = self.get_neighbors(proto_id, rel_type="USES_ALGORITHM")
             if not neighbors:
                 return f"No algorithms found for {proto_name}."
@@ -300,7 +312,9 @@ class KnowledgeGraph:
         if "key material for" in q:
             target = _extract_after(original, "key material for")
             all_keys = self.get_entities_by_type("key_material")
-            matched = [k for k in all_keys if k.properties.get("target") == target or target in k.id]
+            matched = [
+                k for k in all_keys if k.properties.get("target") == target or target in k.id
+            ]
             if not matched:
                 return f"No key material found for {target}."
             return "\n".join(f"- {k.id}: {k.properties}" for k in matched)
@@ -361,6 +375,33 @@ class KnowledgeGraph:
     def add_vulnerability(self, service_id: str, cve: str, cvss: float = 0.0, **kwargs) -> Entity:
         entity = self.add_entity("cve", cve, cvss=cvss, **kwargs)
         self.add_relationship(service_id, cve, "AFFECTED_BY")
+        return entity
+
+    # -- attack-surface (v0.5) -----------------------------------------
+
+    def add_domain(self, domain: str, **kwargs) -> Entity:
+        return self.add_entity("domain", domain, **kwargs)
+
+    def add_subdomain(self, domain: str, subdomain: str, **kwargs) -> Entity:
+        entity = self.add_entity("subdomain", subdomain, **kwargs)
+        self.add_relationship(domain, subdomain, "HAS_SUBDOMAIN")
+        return entity
+
+    def add_host_resolution(self, name: str, ip: str, **kwargs) -> Entity:
+        """Record that a name resolves to an IP (added as a `target`)."""
+        entity = self.add_entity("target", ip, **kwargs)
+        self.add_relationship(name, ip, "RESOLVES_TO")
+        return entity
+
+    def add_url(self, host: str, url: str, **kwargs) -> Entity:
+        entity = self.add_entity("url", url, **kwargs)
+        self.add_relationship(host, url, "HAS_URL")
+        return entity
+
+    def add_technology(self, host: str, technology: str, **kwargs) -> Entity:
+        tech_id = f"tech:{technology}"
+        entity = self.add_entity("technology", tech_id, name=technology, **kwargs)
+        self.add_relationship(host, tech_id, "RUNS_TECH")
         return entity
 
     def add_exploit_result(
@@ -480,7 +521,12 @@ class KnowledgeGraph:
         """Register a KDF configuration (algorithm + iteration count + target)."""
         kdf_id = f"kdf:{algorithm}:{iterations}:{target}"
         return self.add_entity(
-            "kdf_config", kdf_id, algorithm=algorithm, iterations=iterations, target=target, **kwargs
+            "kdf_config",
+            kdf_id,
+            algorithm=algorithm,
+            iterations=iterations,
+            target=target,
+            **kwargs,
         )
 
     def _get_key_chain(self, start_id: str) -> list[tuple[Entity, str, int]]:
@@ -491,7 +537,10 @@ class KnowledgeGraph:
         while queue:
             current_id, depth = queue.pop(0)
             for rel in self.get_relationships(current_id, direction="out"):
-                if rel.rel_type in ("DERIVES_KEY", "WRAPS_KEY", "DECRYPTS") and rel.target_id not in visited:
+                if (
+                    rel.rel_type in ("DERIVES_KEY", "WRAPS_KEY", "DECRYPTS")
+                    and rel.target_id not in visited
+                ):
                     visited.add(rel.target_id)
                     neighbor = self.get_entity(rel.target_id)
                     if neighbor:

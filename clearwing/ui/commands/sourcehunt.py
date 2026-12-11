@@ -34,6 +34,16 @@ def _parse_fraction(value: str) -> float:
     return parsed
 
 
+def _positive_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"expected an integer, got {value!r}") from exc
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("value must be at least 1")
+    return parsed
+
+
 def add_parser(subparsers):
     parser = subparsers.add_parser(
         "sourcehunt",
@@ -67,9 +77,13 @@ def add_parser(subparsers):
     parser.add_argument("--machine-fd", type=int, help=argparse.SUPPRESS)
     parser.add_argument(
         "--flow",
-        choices=["legacy", "proof"],
+        choices=["legacy", "proof", "recursive"],
         default="legacy",
-        help="Investigation engine: legacy file agents or proof obligations (default: legacy)",
+        help=(
+            "Investigation engine: legacy file agents, proof obligations, or "
+            "recursive (local-only, no-budget, tag-driven with callgraph "
+            "deepening) (default: legacy)"
+        ),
     )
     parser.add_argument("--branch", default="main", help="Git branch to clone (default: main)")
     parser.add_argument(
@@ -252,6 +266,17 @@ def add_parser(subparsers):
         help="Override redundancy count for high-ranked files (default: auto from priority)",
     )
     parser.add_argument(
+        "--max-steps-without-progress",
+        type=int,
+        default=8,
+        metavar="N",
+        dest="max_steps_without_progress",
+        help=(
+            "Stop a hunter after N consecutive steps with no new finding, "
+            "potential, or first read of an unread file (0 disables; default 8)"
+        ),
+    )
+    parser.add_argument(
         "--shard-entry-points",
         action="store_true",
         default=False,
@@ -330,6 +355,16 @@ def add_parser(subparsers):
         help="Lines per directly seeded target-file window (40-500; default: 480).",
     )
     parser.add_argument(
+        "--full-trace",
+        action="store_true",
+        default=False,
+        dest="full_trace",
+        help=(
+            "Retain full record_finding trace text instead of capping each "
+            "code_snippet and note field at 4096 characters."
+        ),
+    )
+    parser.add_argument(
         "--seed-corpus",
         default=None,
         dest="seed_corpus",
@@ -385,6 +420,13 @@ def add_parser(subparsers):
         default=None,
         metavar="N",
         help="CPU limit per sandbox (default: auto; 0 disables the limit)",
+    )
+    parser.add_argument(
+        "--sandbox-memory-mb",
+        type=int,
+        default=None,
+        metavar="MiB",
+        help="Memory limit per sandbox in MiB (default: 4096)",
     )
     parser.add_argument(
         "--tier-split",
@@ -686,6 +728,22 @@ def add_parser(subparsers):
         help="Budget band for --reveng hunting (default: deep)",
     )
     parser.add_argument(
+        "--nday-filter-batch-size",
+        type=_positive_int,
+        default=None,
+        help="Candidates per LLM call in the --nday filter stage "
+        "(default: 10). Shrink for smaller local models whose output "
+        "budget truncates a 10-item batch.",
+    )
+    parser.add_argument(
+        "--reveng-batch-size",
+        type=_positive_int,
+        default=None,
+        help="Functions per LLM call in the --reveng reconstruction stage "
+        "(default: 8). Shrink for smaller local models whose output "
+        "budget truncates an 8-item batch.",
+    )
+    parser.add_argument(
         "--model", default=None, help="Override all role models with one model name"
     )
     parser.add_argument(
@@ -917,6 +975,7 @@ def handle(cli, args):
             budget_band=args.nday_budget,
             project=args.repo,
             output_dir=args.output_dir,
+            filter_batch_size=args.nday_filter_batch_size,
         )
         result = asyncio.run(pipeline.arun(candidates))
 
@@ -972,6 +1031,7 @@ def handle(cli, args):
             budget_band=args.reveng_budget,
             output_dir=args.output_dir,
             project_name=os.path.basename(binary_path),
+            reconstruction_batch_size=args.reveng_batch_size,
         )
         result = asyncio.run(pipeline.arun())
 
@@ -1124,6 +1184,7 @@ def handle(cli, args):
                 depth=args.depth,
                 budget_usd=args.budget,
                 sandbox_cpus=args.sandbox_cpus,
+                sandbox_memory_mb=args.sandbox_memory_mb,
                 enable_semgrep=args.semgrep,
                 output_dir=args.output_dir,
                 enable_github_checks=args.github_checks,
@@ -1170,6 +1231,7 @@ def handle(cli, args):
                 depth=args.depth,
                 budget_usd=args.budget,
                 sandbox_cpus=args.sandbox_cpus,
+                sandbox_memory_mb=args.sandbox_memory_mb,
                 enable_semgrep=args.semgrep,
                 enable_github_checks=args.github_checks,
                 github_check_name=args.github_check_name,
@@ -1236,6 +1298,7 @@ def handle(cli, args):
         exploit_mode=args.exploit_mode,
         starting_band=args.starting_band,
         redundancy_override=args.redundancy,
+        max_steps_without_progress=args.max_steps_without_progress,
         shard_entry_points=True if args.shard_entry_points else None,
         min_shard_rank=args.min_shard_rank,
         seed_corpus_sources=((["git_cve"] if args.seed_cves else []) or None),
@@ -1253,6 +1316,7 @@ def handle(cli, args):
         enable_semgrep=args.semgrep,
         live=args.live,
         sandbox_cpus=args.sandbox_cpus,
+        sandbox_memory_mb=args.sandbox_memory_mb,
         flow=args.flow,
         proof_compile_commands=args.compile_commands,
         proof_validation_manifest=args.validation_manifest,
@@ -1270,6 +1334,7 @@ def handle(cli, args):
         falsify=args.falsify,
         checkpoint_path=getattr(args, "checkpoint_path", None),
         stop_after=getattr(args, "stop_after", None),
+        trace_step_max_chars=0 if getattr(args, "full_trace", False) else 4096,
     )
 
     cli.console.print(
@@ -1396,14 +1461,14 @@ def _handle_machine(descriptor: int, *, enable_semgrep: bool = False) -> int:
                 output_formats=parsed.get("format"),
                 checkpoint=parsed.get("checkpoint"),
                 stop_after=parsed.get("stop_after"),
+                proof_compile_commands=parsed.get("compile_commands"),
+                proof_build_configuration=parsed.get("build_configuration", "default"),
                 enable_semgrep=enable_semgrep or parsed["semgrep"],
                 provider_manager=provider_manager,
-                on_progress=lambda progress: channel.emit(
-                    "progress", _public_progress(progress)
-                ),
+                on_progress=lambda progress: channel.emit("progress", _public_progress(progress)),
             ).arun()
         )
-        channel.result(_public_result(result))
+        channel.result(_public_result(result), allow_truncation=False)
         return 0
     except BaseException as exc:  # noqa: BLE001
         channel.error(exc)
@@ -1437,13 +1502,15 @@ def _machine_request(value: dict[str, Any]) -> dict[str, Any]:
         "semgrep",
         "checkpoint",
         "stop_after",
+        "build_configuration",
+        "compile_commands",
     }
     unknown = sorted(set(value) - allowed)
     if unknown:
         raise ValueError(f"unknown request field(s): {', '.join(unknown)}")
     repo_url = _repository_url(value.get("repo_url"))
     depth = _choice(value.get("depth", "standard"), "depth", {"quick", "standard", "deep"})
-    flow = _choice(value.get("flow", "legacy"), "flow", {"legacy", "proof"})
+    flow = _choice(value.get("flow", "legacy"), "flow", {"legacy", "proof", "recursive"})
     agent_mode = _choice(
         value.get("agent_mode", "auto"), "agent_mode", {"auto", "constrained", "deep"}
     )
@@ -1452,9 +1519,7 @@ def _machine_request(value: dict[str, Any]) -> dict[str, Any]:
         "branch": _bounded_text(value.get("branch", "main"), "branch", 256),
         "depth": depth,
         "budget_usd": _bounded_number(value.get("budget_usd", 0.0), "budget_usd", 0, 10000),
-        "max_parallel": _bounded_integer(
-            value.get("max_parallel", 8), "max_parallel", 1, 64
-        ),
+        "max_parallel": _bounded_integer(value.get("max_parallel", 8), "max_parallel", 1, 64),
         "verify": _boolean(value.get("verify", True), "verify"),
         "exploit": _boolean(value.get("exploit", True), "exploit"),
         "flow": flow,
@@ -1485,9 +1550,33 @@ def _machine_request(value: dict[str, Any]) -> dict[str, Any]:
         parsed["subsystem_max_parallel"] = value["subsystem_max_parallel"]
     if "subsystem_max_files" in value:
         parsed["subsystem_max_files"] = value["subsystem_max_files"]
+    if "build_configuration" in value:
+        parsed["build_configuration"] = _bounded_text(
+            value["build_configuration"], "build_configuration", 128
+        )
+    if "compile_commands" in value:
+        parsed["compile_commands"] = _bounded_text(
+            value["compile_commands"], "compile_commands", 4096
+        )
     if "format" in value:
-        fmt = value["format"]
-        parsed["format"] = [fmt] if isinstance(fmt, str) else fmt
+        raw_formats = value["format"]
+        if isinstance(raw_formats, str):
+            raw_formats = [raw_formats]
+        if not isinstance(raw_formats, list):
+            raise ValueError("format must be a string or list of strings")
+        formats = []
+        for item in raw_formats:
+            if not isinstance(item, str):
+                raise ValueError("format entries must be strings")
+            formats.extend(part.strip() for part in item.split(",") if part.strip())
+        allowed_formats = {"sarif", "markdown", "json", "all"}
+        invalid_formats = sorted(set(formats) - allowed_formats)
+        if not formats or invalid_formats:
+            raise ValueError(
+                "format must contain one or more of "
+                f"{sorted(allowed_formats)}; invalid: {invalid_formats}"
+            )
+        parsed["format"] = list(dict.fromkeys(formats))
     if "checkpoint" in value:
         checkpoint = value["checkpoint"]
         if not isinstance(checkpoint, dict):
@@ -1523,29 +1612,36 @@ def _public_progress(progress: Any) -> dict[str, Any]:
         "cost_usd": item.get("cost_usd")
         if isinstance(item.get("cost_usd"), (int, float))
         else None,
+        "progress": item.get("progress")
+        if isinstance(item.get("progress"), (int, float)) and 0.0 <= item["progress"] <= 1.0
+        else None,
     }
     for source, count in (
         ("files", "file_count"),
         ("symbols", "symbol_count"),
         ("finding_ids", "finding_id_count"),
     ):
+        bounded_count = item.get(count)
+        if isinstance(bounded_count, int) and bounded_count >= 0:
+            public[count] = bounded_count
+            continue
         values = item.get(source)
         if isinstance(values, (list, tuple, set)):
             public[count] = len(values)
+    for key in ("error_code", "error_message"):
+        value = text(key, 1024)
+        if value is not None:
+            public[key] = value
     error = item.get("error")
     if isinstance(error, dict):
         for source, target in (("code", "error_code"), ("message", "error_message")):
             value = error.get(source)
             if isinstance(value, str) and value:
-                public[target] = value.encode("utf-8")[:1024].decode(
-                    "utf-8", errors="ignore"
-                )
+                public[target] = value.encode("utf-8")[:1024].decode("utf-8", errors="ignore")
     return {key: value for key, value in public.items() if value is not None and value != ""}
 
 
 def _public_result(result: Any) -> dict[str, Any]:
-    max_findings_per_bucket = 16
-
     def text(value: Any, maximum_bytes: int) -> str | None:
         if not isinstance(value, str) or not value:
             return None
@@ -1578,7 +1674,7 @@ def _public_result(result: Any) -> dict[str, Any]:
         return {key: value for key, value in public.items() if value is not None and value != ""}
 
     def findings_bucket(values: list[Any]) -> list[dict[str, Any]]:
-        return [finding(item) for item in values[:max_findings_per_bucket]]
+        return [finding(item) for item in values]
 
     findings = list(result.findings)
     verified_findings = list(result.verified_findings)

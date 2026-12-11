@@ -1453,6 +1453,8 @@ def build_subsystem_hunter_agent(
     campaign_hint: str | None = None,
     callgraph: Any = None,
     max_files_in_prompt: int | None = None,
+    max_steps_without_progress: int = 8,
+    trace_step_max_chars: int = 4096,
 ) -> tuple[NativeHunter, HunterContext]:
     """Build a subsystem-level hunter agent (spec 006).
 
@@ -1469,17 +1471,14 @@ def build_subsystem_hunter_agent(
         callgraph=callgraph,
         subsystem=subsystem,
         require_invariant_map=True,
+        trace_step_max_chars=trace_step_max_chars,
     )
 
     tools = build_deep_agent_tools(ctx)
     if callgraph is not None:
         n_funcs = sum(len(v) for v in callgraph.functions.values())
         n_edges = sum(len(v) for v in callgraph.calls_out.values())
-        cg_tool_names = [
-            t.name
-            for t in tools
-            if t.name in _CALLGRAPH_NAVIGATION_TOOL_NAMES
-        ]
+        cg_tool_names = [t.name for t in tools if t.name in _CALLGRAPH_NAVIGATION_TOOL_NAMES]
         logger.info(
             "[%s] callgraph active: functions=%d edges=%d tools=%s",
             subsystem.root_path,
@@ -1516,6 +1515,7 @@ def build_subsystem_hunter_agent(
         max_steps=max_steps,
         agent_mode="deep",
         budget_usd=budget_usd,
+        max_steps_without_progress=max_steps_without_progress,
         initial_user_message=_initial_msg,
     ), ctx
 
@@ -1529,7 +1529,7 @@ class HunterRunResult:
     cost_usd: float
     tokens_used: int
     # "completed" | "budget_exhausted" | "max_steps" | "degenerate_loop"
-    # | "empty_response"
+    # | "empty_response" | "stalled"
     stop_reason: str
     transcript_summary: str = ""
     potentials: list[dict] = field(default_factory=list)
@@ -1547,14 +1547,24 @@ class NativeHunter:
     initial_user_message: str = ""  # spec 006: override default first message
     max_repeated_skips: int = 15  # hard cap on total skipped degenerate-loop calls before giving up
     lead_checkpoint_calls: int = 4
+    # Stop when this many consecutive steps make no new progress — no new
+    # finding, no new potential, and no first read of an unread file. 0 disables.
+    # Complements degenerate_loop (repeated identical calls) and empty_response
+    # (empty turns), which do not catch varied-but-unproductive reading.
+    max_steps_without_progress: int = 8
     summarizer: ContextSummarizer | None = field(default=None)
 
-    def _should_stop(self, step: int, cost_usd: float) -> str | None:
+    def _should_stop(self, step: int, cost_usd: float, steps_since_progress: int = 0) -> str | None:
         """Return a stop reason string, or None to continue."""
         if self.budget_usd > 0 and cost_usd >= self.budget_usd * 0.9:
             return "budget_exhausted"
         if step > self.max_steps:
             return "max_steps"
+        if (
+            self.max_steps_without_progress > 0
+            and steps_since_progress >= self.max_steps_without_progress
+        ):
+            return "stalled"
         return None
 
     @tracer.agent(name="sourcehunt.hunter")
@@ -1588,17 +1598,48 @@ class NativeHunter:
         visible_read_ranges: dict[str, list[tuple[int, int]]] = {
             path: list(ranges) for path, ranges in self.ctx.read_ranges.items()
         }
-        overlapping_refreshes: dict[str, int] = {}
         flags_raised: int = 0
         empty_response_nudges: int = 0
         potential_reminder_active = False
         exploration_calls_since_checkpoint = 0
         active_potential_id: str | None = None
-
         synthesis_injected = False
         step = 0
+        # Progress guard: a step counts as progress when it adds a finding, a
+        # potential, reads a previously-unread file, or returns a previously-
+        # unread range from a deep read_file call. A successful execute or
+        # write_file does not count — otherwise a stream of varied failing
+        # commands would silently reset the stall counter.
+        # When nothing advances for max_steps_without_progress steps the hunter
+        # stops (see _should_stop). Steps that only reissued an already-
+        # throttled call are left to the degenerate_loop terminal, so they do
+        # not count toward the stall.
+        last_progress_sig = (
+            len(self.ctx.findings),
+            len(self.ctx.potentials),
+            len(self.ctx.files_read),
+            len(self.ctx.deep_files_read),
+            0,
+        )
+        deep_read_ranges: dict[str, list[tuple[int, int]]] = {}
+        deep_read_range_progress = 0
+        steps_since_progress = 0
+        prev_step_had_skip = False
         while True:
             step += 1
+            progress_sig = (
+                len(self.ctx.findings),
+                len(self.ctx.potentials),
+                len(self.ctx.files_read),
+                len(self.ctx.deep_files_read),
+                deep_read_range_progress,
+            )
+            if progress_sig != last_progress_sig:
+                last_progress_sig = progress_sig
+                steps_since_progress = 0
+            elif not prev_step_had_skip:
+                steps_since_progress += 1
+            prev_step_had_skip = False
             # Forced fresh synthesis: when approaching the stop boundary,
             # inject a user message demanding the model consolidate findings
             # before we cut it off.
@@ -1630,7 +1671,7 @@ class NativeHunter:
                         "recorded. If no finding was recorded, state that plainly.",
                     )
                 )
-            stop_reason = self._should_stop(step, total_cost_usd)
+            stop_reason = self._should_stop(step, total_cost_usd, steps_since_progress)
             if stop_reason:
                 logger.warning(
                     "Hunter stopped for %s: %s (step=%d, cost=$%.4f, findings=%d)",
@@ -1735,7 +1776,6 @@ class NativeHunter:
                     pre = len(messages)
                     messages = await self.summarizer.summarize(messages, self.llm)
                     visible_read_ranges.clear()
-                    overlapping_refreshes.clear()
                     logger.info("Hunter context summarized: %d → %d messages", pre, len(messages))
 
                 provider_name = getattr(self.llm, "provider_name", None)
@@ -1747,9 +1787,7 @@ class NativeHunter:
                         "defer_potential",
                     }
                     active_tools = [
-                        tool
-                        for tool in active_tools
-                        if tool.name not in inactive_potential_tools
+                        tool for tool in active_tools if tool.name not in inactive_potential_tools
                     ]
                 response = await self.llm.achat(
                     messages=messages,
@@ -1763,9 +1801,7 @@ class NativeHunter:
                     # providers without caching. The key is stable per hunt so
                     # OpenAI-style routing keeps hitting the same prefix cache.
                     cache_prefix=True,
-                    prompt_cache_key=(
-                        f"{self.ctx.session_id or ''}:{self.ctx.work_item_id or ''}"
-                    ),
+                    prompt_cache_key=(f"{self.ctx.session_id or ''}:{self.ctx.work_item_id or ''}"),
                 )
                 input_tokens = response.usage.prompt_tokens or 0
                 output_tokens = response.usage.completion_tokens or 0
@@ -1934,26 +1970,6 @@ class NativeHunter:
                             tool_arguments,
                         )
                     )
-                    reread_blocked = False
-                    reread_refresh = False
-                    reread_range: tuple[int, int] | None = None
-                    reread_path = ""
-                    if tool_call.fn_name == "read_file":
-                        reread_path = str(tool_arguments.get("path") or "")
-                        reread_range = _requested_read_range(tool_arguments)
-                        covered = _range_coverage_fraction(
-                            reread_range,
-                            visible_read_ranges.get(reread_path, []),
-                        )
-                        if covered >= 0.8:
-                            overlapping_refreshes[reread_path] = (
-                                overlapping_refreshes.get(reread_path, 0) + 1
-                            )
-                            reread_refresh = True
-                            reread_blocked = overlapping_refreshes[reread_path] > 1
-                        else:
-                            overlapping_refreshes[reread_path] = 0
-
                     # Keyed on a normalized prefix rather than the full argument
                     # string: models stuck in a degenerate loop often reissue the
                     # same call with a growing/mutating tail (e.g. appending
@@ -2027,25 +2043,9 @@ class NativeHunter:
                                 "dynamic_verification_blocked": True,
                             },
                         )
-                    elif reread_blocked and not skipped:
-                        tool_output = {
-                            "status": "read_already_recent",
-                            "error": (
-                                "At least 80% of this range is already present in the active "
-                                "conversation, and one context refresh was already allowed. "
-                                "This is now a reread spiral. Read a focused function/range or "
-                                "follow a caller, callee, reference, or active potential instead."
-                            ),
-                            "requested_range": reread_range,
-                            "visible_ranges": visible_read_ranges.get(reread_path, [])[-6:],
-                        }
-                        tool_summary = _tool_output_text(
-                            tool_call.fn_name,
-                            tool_arguments,
-                            tool_output,
-                        )
                     elif skipped:
                         total_repeated_skips += 1
+                        prev_step_had_skip = True
                         tool_output = {
                             "error": (
                                 "tool call skipped: you already made this exact call and it "
@@ -2079,18 +2079,27 @@ class NativeHunter:
                             },
                         )
                         tool_output = await self._run_tool(tools_by_name, tool_call)
-                        if tool_call.fn_name == "read_file" and reread_range is not None:
-                            visible_read_ranges.setdefault(reread_path, []).append(reread_range)
-                            if reread_refresh and isinstance(tool_output, str):
-                                tool_output = (
-                                    "[CONTEXT REFRESH: this range substantially overlaps code "
-                                    "still present in the active conversation.]\n" + tool_output
+                        if tool_call.fn_name == "read_file" and isinstance(tool_output, str):
+                            reread_path = str(tool_arguments.get("path") or "")
+                            tool_summary, returned_range = _read_file_tool_response(
+                                tool_arguments,
+                                tool_output,
+                                visible_read_ranges.get(reread_path, []),
+                            )
+                            if returned_range is not None:
+                                ranges = deep_read_ranges.setdefault(reread_path, [])
+                                if _uncovered_read_ranges(returned_range, ranges):
+                                    deep_read_range_progress += 1
+                                    ranges.append(returned_range)
+                                visible_read_ranges.setdefault(reread_path, []).append(
+                                    returned_range
                                 )
-                        tool_summary = _tool_output_text(
-                            tool_call.fn_name,
-                            tool_arguments,
-                            tool_output,
-                        )
+                        else:
+                            tool_summary = _tool_output_text(
+                                tool_call.fn_name,
+                                tool_arguments,
+                                tool_output,
+                            )
                         trajectory.log(
                             "tool_result",
                             {
@@ -2137,9 +2146,7 @@ class NativeHunter:
                             and str(tool_output).startswith("Deferred potential")
                         ):
                             active_potential_id = (
-                                self.ctx.potentials[0].get("id")
-                                if self.ctx.potentials
-                                else None
+                                self.ctx.potentials[0].get("id") if self.ctx.potentials else None
                             )
                         elif (
                             active_potential_id is None
@@ -2503,7 +2510,9 @@ def _requested_read_range(arguments: dict[str, Any]) -> tuple[int, int]:
     if start_line is not None:
         start = max(1, int(start_line))
         end_line = arguments.get("end_line")
-        end = int(end_line) if end_line is not None else start + int(arguments.get("limit", 2000)) - 1
+        end = (
+            int(end_line) if end_line is not None else start + int(arguments.get("limit", 2000)) - 1
+        )
         return start, max(start, end)
     offset = max(0, int(arguments.get("offset", 0)))
     limit = max(1, int(arguments.get("limit", 2000)))
@@ -2531,6 +2540,78 @@ def _range_coverage_fraction(
         else:
             merged.append((left, right))
     return sum(right - left + 1 for left, right in merged) / total
+
+
+def _uncovered_read_ranges(
+    requested: tuple[int, int], covered_ranges: list[tuple[int, int]]
+) -> list[tuple[int, int]]:
+    """Return requested line intervals not already represented in context."""
+    start, end = requested
+    intersections = sorted(
+        (max(start, covered_start), min(end, covered_end))
+        for covered_start, covered_end in covered_ranges
+        if max(start, covered_start) <= min(end, covered_end)
+    )
+    uncovered: list[tuple[int, int]] = []
+    cursor = start
+    for left, right in intersections:
+        if left > cursor:
+            uncovered.append((cursor, left - 1))
+        cursor = max(cursor, right + 1)
+        if cursor > end:
+            break
+    if cursor <= end:
+        uncovered.append((cursor, end))
+    return uncovered
+
+
+_READ_FILE_METADATA = re.compile(r"\n?\[CLEARWING_READ_METADATA total_lines=(\d+)\]\s*$")
+
+
+def _format_line_ranges(ranges: list[tuple[int, int]]) -> str:
+    if not ranges:
+        return "None"
+    return ", ".join(f"{start}-{end}" if start != end else str(start) for start, end in ranges)
+
+
+def _read_file_tool_response(
+    arguments: dict[str, Any],
+    raw_output: str,
+    visible_ranges: list[tuple[int, int]],
+) -> tuple[str, tuple[int, int] | None]:
+    """Render truthful read metadata from source lines actually sent to the model."""
+
+    requested = _requested_read_range(arguments)
+    metadata_match = _READ_FILE_METADATA.search(raw_output)
+    total_lines = int(metadata_match.group(1)) if metadata_match else None
+    content = _READ_FILE_METADATA.sub("", raw_output)
+    rendered_content = _clip_text(content, 3000)
+    numbered = [
+        int(match.group(1))
+        for line in rendered_content.splitlines()
+        if (match := re.match(r"\s*(\d+)\t", line))
+    ]
+    returned = (numbered[0], numbered[-1]) if numbered else None
+    coverage = _range_coverage_fraction(returned, visible_ranges) if returned is not None else 0.0
+    uncovered = _uncovered_read_ranges(returned, visible_ranges) if returned is not None else []
+    eof = total_lines is not None and requested[1] >= total_lines
+    truncated = bool(re.search(r"\[(?:file )?truncated at \d+ characters\]", content)) or len(
+        content
+    ) > len(rendered_content)
+
+    header = "\n".join(
+        [
+            "[READ_FILE]",
+            f"Requested: {requested[0]}-{requested[1]}",
+            f"Returned: {_format_line_ranges([returned] if returned else [])}",
+            f"EOF: {eof}",
+            f"Truncated: {truncated}",
+            f"Overlap: {coverage:.0%}",
+            f"New lines: {_format_line_ranges(uncovered)}",
+            "[/READ_FILE]",
+        ]
+    )
+    return f"{header}\n{rendered_content}", returned
 
 
 def _summarize_match_list(tool_name: str, value: list[Any]) -> str:
@@ -2726,6 +2807,7 @@ def build_hunter_agent(
     seed_context: str | None = None,
     findings_pool: Any = None,
     callgraph: Any = None,
+    max_steps_without_progress: int = 8,
 ) -> tuple[NativeHunter, HunterContext]:
     """Build a per-file native hunter runtime.
 
@@ -2862,6 +2944,7 @@ def build_hunter_agent(
         max_steps=max_steps,
         agent_mode=agent_mode,
         budget_usd=budget_usd,
+        max_steps_without_progress=max_steps_without_progress,
         summarizer=ContextSummarizer(),
         initial_user_message=initial_user_message,
     ), ctx

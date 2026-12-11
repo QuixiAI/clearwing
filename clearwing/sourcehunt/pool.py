@@ -50,6 +50,13 @@ TierBudget = _ExecutorTierBudget
 # --- Band promotion (spec 003) ---------------------------------------------
 
 BAND_ORDER = ("fast", "standard", "deep")
+DEFAULT_TRACE_STEP_MAX_CHARS = 4096
+
+
+def _normalized_trace_cap(trace_step_max_chars: int) -> int:
+    """Return the canonical trace retention policy used in compatibility IDs."""
+
+    return max(0, trace_step_max_chars)
 
 
 @dataclass
@@ -76,9 +83,7 @@ class WorkItem:
     seed_context: str | None = None  # spec 004 seed corpus
     context_id: str = ""  # hash of per-file seeded-crash/static prompt inputs
 
-    def stable_identifier(self, run_id: str, tier: str = "") -> str:
-        # The id must vary with everything that changes the hunt result, so the
-        # work cache never returns a result computed under different inputs.
+    def _identity_payload(self, run_id: str, tier: str) -> dict[str, Any]:
         entry_point = self.entry_point
         entry_point_id = (
             {
@@ -91,23 +96,38 @@ class WorkItem:
             if entry_point is not None
             else None
         )
-        return stable_run_id(
-            "work",
-            {
-                "run_id": run_id,
-                "file": self.file_target.get("path", ""),
-                "tier": tier,
-                "target_start_line": self.file_target.get("target_start_line"),
-                "target_end_line": self.file_target.get("target_end_line"),
-                "target_sha256": self.file_target.get("target_sha256"),
-                "band": self.band,
-                "attempt": self.attempt,
-                "entry_point": entry_point_id,
-                "seed_context": self.seed_context,
-                "seed_transcript": self.seed_transcript,
-                "context_id": self.context_id,
-            },
-        )
+        return {
+            "run_id": run_id,
+            "file": self.file_target.get("path", ""),
+            "tier": tier,
+            "target_start_line": self.file_target.get("target_start_line"),
+            "target_end_line": self.file_target.get("target_end_line"),
+            "target_sha256": self.file_target.get("target_sha256"),
+            "band": self.band,
+            "attempt": self.attempt,
+            "entry_point": entry_point_id,
+            "seed_context": self.seed_context,
+            "seed_transcript": self.seed_transcript,
+            "context_id": self.context_id,
+        }
+
+    def stable_identifier(self, run_id: str, tier: str = "") -> str:
+        """Return the legacy semantic ID used by instrumentation and findings."""
+
+        return stable_run_id("work", self._identity_payload(run_id, tier))
+
+    def cache_identifier(
+        self,
+        run_id: str,
+        tier: str = "",
+        *,
+        trace_step_max_chars: int = DEFAULT_TRACE_STEP_MAX_CHARS,
+    ) -> str:
+        """Return a retention-policy-specific ID for persisted hunter work."""
+
+        payload = self._identity_payload(run_id, tier)
+        payload["trace_step_max_chars"] = _normalized_trace_cap(trace_step_max_chars)
+        return stable_run_id("work", payload)
 
 
 def _target_label(file_target: FileTarget) -> str:
@@ -237,6 +257,7 @@ class HuntPoolConfig:
     max_band: str = "standard"  # highest band promotion can reach
     band_budget: BandBudget = field(default_factory=BandBudget)
     redundancy_override: int | None = None
+    max_steps_without_progress: int = 8
     entry_points_by_file: dict = field(default_factory=dict)  # {path: [EntryPoint]}
     seed_corpus_by_file: dict = field(default_factory=dict)  # {path: [SeedCorpusEntry]}
     shard_entry_points: bool = False
@@ -247,6 +268,61 @@ class HuntPoolConfig:
     work_cache: Any = None  # HuntWorkCache | None — work-item-granular hunt resume
     explicit_target_windows: bool = False
     callgraph: Any = None
+    # A1 deterministic diversity: when True, order files WITHIN each tier by a
+    # round-robin across multiple deterministic scoring lenses (attack surface,
+    # influence, reachability, and the balanced priority) instead of a single
+    # priority sort. When a tier's budget cannot cover the whole tier, this
+    # makes the hunted prefix span diverse viewpoints rather than the single
+    # priority formula's favorites — so a file that is strong in one dimension
+    # (e.g. a high-surface parser with mediocre influence) is not consistently
+    # buried and starved. Reproducible (a pure transform of the scores) and
+    # frontier-free; it widens coverage without changing the A/B/C tiers.
+    diversify_order: bool = False
+    # Per-field character cap for trace-step code_snippet and note strings.
+    # 0 or negative disables the cap (full trace retained).
+    trace_step_max_chars: int = DEFAULT_TRACE_STEP_MAX_CHARS
+
+
+# --- A1 deterministic diversity: multi-view within-tier ordering -------------
+
+#: Scoring lenses for deterministic-diversity ordering. Each is a (name, key)
+#: pair where key maps a FileTarget to a sort score (higher = more important).
+#: "balanced" is the existing priority formula, kept FIRST so the very top of a
+#: tier is unchanged; the others each emphasize a single dimension so files that
+#: are extreme in that one dimension surface early.
+_DIVERSITY_VIEWS: list[tuple[str, Callable[[FileTarget], float]]] = [
+    ("balanced", lambda ft: float(ft.get("priority", 0.0))),
+    ("surface", lambda ft: float(ft.get("surface", 0))),
+    ("influence", lambda ft: float(ft.get("influence", 0))),
+    ("reachability", lambda ft: float(ft.get("reachability", 0))),
+]
+
+
+def diversified_tier_order(files: list[FileTarget]) -> list[FileTarget]:
+    """Order a tier's files by round-robin across the diversity views.
+
+    Each view ranks the files independently (score desc, then path for a
+    deterministic tiebreak). We then emit view0's #1, view1's #1, …, view0's
+    #2, … skipping files already emitted, until every file has been placed.
+    The result is fully deterministic given the (path, scores) and puts a
+    diverse set — not one lens's favorites — at the front of the tier.
+    """
+    if len(files) <= 1:
+        return list(files)
+    ranked: list[list[FileTarget]] = []
+    for _name, key in _DIVERSITY_VIEWS:
+        ranked.append(sorted(files, key=lambda ft: (-key(ft), ft.get("path", ""))))
+    ordered: list[FileTarget] = []
+    seen: set[int] = set()
+    for depth in range(len(files)):
+        for lst in ranked:
+            if depth < len(lst):
+                ft = lst[depth]
+                fid = id(ft)
+                if fid not in seen:
+                    seen.add(fid)
+                    ordered.append(ft)
+    return ordered
 
 
 def _format_seed_context(entries: list) -> str | None:
@@ -430,8 +506,15 @@ class HunterPool:
         # budget is exhausted. Sort each tier by priority descending (stable,
         # so equal-priority files keep their enumeration order) to make the
         # ranker's scores actually drive hunt order.
-        for _tier_files in by_tier.values():
-            _tier_files.sort(key=lambda ft: ft.get("priority", 0.0), reverse=True)
+        if self.config.diversify_order:
+            # A1: diversify the within-tier consumption order so a budget that
+            # cannot cover the whole tier still hunts a diverse prefix.
+            for _tier, _tier_files in list(by_tier.items()):
+                by_tier[_tier] = diversified_tier_order(_tier_files)
+            logger.info("HunterPool: A1 deterministic-diversity ordering enabled")
+        else:
+            for _tier_files in by_tier.values():
+                _tier_files.sort(key=lambda ft: ft.get("priority", 0.0), reverse=True)
 
         total_budget = self.config.budget_usd
         tb = self.config.tier_budget
@@ -525,10 +608,7 @@ class HunterPool:
             result.target
             for result in self._results.values()
             if result.status == "completed"
-            and (
-                not self.config.explicit_target_windows
-                or result.stop_reason == "completed"
-            )
+            and (not self.config.explicit_target_windows or result.stop_reason == "completed")
         }
         labels_by_file: dict[str, set[str]] = {}
         for file_target in self.config.files:
@@ -580,17 +660,19 @@ class HunterPool:
                 return False
             band_cost = self.config.band_budget.for_band(wi.band)
             work_item_id = wi.stable_identifier(self.config.session_id_prefix, tier)
-            cached = self.config.work_cache.load(work_item_id) if self.config.work_cache else None
+            cache_id = wi.cache_identifier(
+                self.config.session_id_prefix,
+                tier,
+                trace_step_max_chars=self.config.trace_step_max_chars,
+            )
+            cached = self.config.work_cache.load(cache_id) if self.config.work_cache else None
             if cached is not None and (
                 cached.target != _target_label(wi.file_target)
                 or cached.tier != tier
                 or cached.band != wi.band
-                or (
-                    self.config.explicit_target_windows
-                    and cached.stop_reason != "completed"
-                )
+                or (self.config.explicit_target_windows and cached.stop_reason != "completed")
             ):
-                logger.warning("Ignoring mismatched cached hunter work %s", work_item_id)
+                logger.warning("Ignoring mismatched cached hunter work %s", cache_id)
                 cached = None
             if cached is not None:
                 logger.info("Reusing completed hunter work for %s", wi.file_target.get("path", ""))
@@ -611,7 +693,7 @@ class HunterPool:
                     )
                 )
                 from_cache = False
-            in_flight[task] = (wi, work_item_id, from_cache)
+            in_flight[task] = (wi, cache_id, from_cache)
             return True
 
         for _ in range(max(1, self.config.max_parallel)):
@@ -631,7 +713,7 @@ class HunterPool:
                     timeout,
                     len(in_flight),
                 )
-                for task, (wi, _work_item_id, _from_cache) in list(in_flight.items()):
+                for task, (wi, _cache_id, _from_cache) in list(in_flight.items()):
                     task.cancel()
                     key = _target_label(wi.file_target)
                     async with self._state_lock:
@@ -646,7 +728,7 @@ class HunterPool:
                 return spent
 
             for task in done:
-                wi, work_item_id, from_cache = in_flight.pop(task)
+                wi, cache_id, from_cache = in_flight.pop(task)
                 key = _target_label(wi.file_target)
                 try:
                     result = await task
@@ -683,11 +765,9 @@ class HunterPool:
                     and self.config.work_cache is not None
                 ):
                     try:
-                        self.config.work_cache.save(work_item_id, result)
+                        self.config.work_cache.save(cache_id, result)
                     except Exception:
-                        logger.warning(
-                            "Could not cache completed work %s", work_item_id, exc_info=True
-                        )
+                        logger.warning("Could not cache completed work %s", cache_id, exc_info=True)
                 ep_suffix = f":{wi.entry_point.function_name}" if wi.entry_point else ""
                 async with self._state_lock:
                     self._results[f"{key}{ep_suffix}:{wi.band}:{wi.attempt}"] = result
@@ -997,6 +1077,7 @@ class HunterPool:
             seed_context=seed_context,
             findings_pool=self.config.findings_pool,
             callgraph=self.config.callgraph,
+            max_steps_without_progress=self.config.max_steps_without_progress,
         )
         self._configure_hunter_context(result, work_item_id)
         return result
@@ -1010,5 +1091,6 @@ class HunterPool:
             return
         context.work_item_id = work_item_id
         context.instrumentation = self.config.instrumentation
+        context.trace_step_max_chars = self.config.trace_step_max_chars
         if self.config.trajectory_root is not None:
             context.trajectory_dir = Path(self.config.trajectory_root) / work_item_id

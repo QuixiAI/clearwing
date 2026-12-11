@@ -24,7 +24,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from opentelemetry import trace as otel_trace
 
@@ -94,6 +94,9 @@ from .variant_loop import (
     VariantPatternGenerator,
 )
 from .verifier import Verifier, apply_verifier_result
+
+if TYPE_CHECKING:
+    from .recursive_hunt_adapter import UnitHuntResult
 
 logger = logging.getLogger(__name__)
 tracer = get_oi_tracer(__name__)
@@ -166,6 +169,7 @@ class SourceHuntProgress:
     symbols: tuple[str, ...] = ()
     finding_ids: tuple[str, ...] = ()
     error: dict[str, Any] | None = None
+    progress: float | None = None
     type: Literal["stage"] = "stage"
 
 
@@ -220,6 +224,120 @@ def _apply_elaboration(finding: Finding, elab_result) -> Finding:
         "elaboration_upgrade_path": elab_result.upgrade_path,
         "exploit_chained_findings": elab_result.chained_findings,
     }
+
+
+_RECURSIVE_SEVERITY_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
+_RECURSIVE_EVIDENCE_RANK = {
+    "crash_reproduced": 4,
+    "root_cause_explained": 3,
+    "static_corroboration": 2,
+    "assumption_broken": 1,
+    "suspicion": 0,
+}
+
+
+def _normalize_recursive_finding_path(path: object) -> str:
+    """Return a stable repository-relative path for recursive finding keys."""
+    return str(path or "").replace("\\", "/").removeprefix("/workspace/").removeprefix("./")
+
+
+def _recursive_finding_rank(finding: Finding) -> tuple[int, int, int]:
+    """Order findings by verification, severity, and evidence strength."""
+    return (
+        1 if finding.get("verified") else 0,
+        _RECURSIVE_SEVERITY_RANK.get(finding.get("severity"), 0),
+        _RECURSIVE_EVIDENCE_RANK.get(finding.get("evidence_level"), 0),
+    )
+
+
+def _dedup_rank_recursive_findings(findings: list[Finding]) -> list[Finding]:
+    """Collapse stable duplicate keys and rank the strongest records first."""
+    best: dict[tuple, Finding] = {}
+    passthrough: list[Finding] = []
+    for finding in findings:
+        file = _normalize_recursive_finding_path(finding.get("file"))
+        line = finding.get("line_number")
+        finding_type = finding.get("finding_type") or finding.get("title")
+        if not file or line is None or not finding_type:
+            passthrough.append(finding)
+            continue
+        key = (file, line, finding_type)
+        current = best.get(key)
+        if current is None or _recursive_finding_rank(finding) > _recursive_finding_rank(current):
+            best[key] = finding
+    merged = [*best.values(), *passthrough]
+    merged.sort(key=_recursive_finding_rank, reverse=True)
+    return merged
+
+
+def _recursive_finding_key(finding: Finding) -> tuple[str, int, str]:
+    """Build the normalized key used by the recursive verification budget."""
+    return (
+        _normalize_recursive_finding_path(finding.get("file")),
+        int(finding.get("line_number") or 0),
+        str(finding.get("finding_type") or finding.get("title") or ""),
+    )
+
+
+def _select_recursive_findings_for_verification(
+    findings: list[Finding],
+    seen: set[tuple[str, int, str]],
+    remaining_budget: int,
+) -> tuple[list[Finding], int, int]:
+    """Select the strongest unique findings within the remaining budget.
+
+    Selection happens per completed hunt unit because recursive verification is
+    part of the online orchestration loop. Sorting each unit before consuming
+    budget prevents a weaker duplicate from displacing stronger evidence.
+    """
+    selected: list[Finding] = []
+    deferred = 0
+    for finding in sorted(findings, key=_recursive_finding_rank, reverse=True):
+        key = _recursive_finding_key(finding)
+        if key in seen:
+            continue
+        seen.add(key)
+        if remaining_budget <= 0:
+            deferred += 1
+            continue
+        remaining_budget -= 1
+        selected.append(finding)
+    return selected, deferred, remaining_budget
+
+
+def _recursive_scope_excluded(
+    path: str,
+    excluded_dirs: set[str],
+    excluded_file_stems: tuple[str, ...],
+) -> bool:
+    """Return whether a path is outside the shipping-source hunt scope."""
+    if not excluded_dirs:
+        return False
+    segments = [segment for segment in str(path).replace("\\", "/").split("/") if segment]
+    if any(segment.lower() in excluded_dirs for segment in segments[:-1]):
+        return True
+    stem = segments[-1].rsplit(".", 1)[0].lower() if segments else ""
+    if stem.startswith(("test_", "fuzz_")):
+        return True
+    return stem.endswith(excluded_file_stems)
+
+
+def _recursive_fixpoint_completion(
+    stopped_reason: str,
+    verification_incomplete: bool,
+    deferred: int,
+    verified_count: int,
+) -> tuple[bool, str | None]:
+    """Apply the documented completed/degraded policy at a clean fixpoint."""
+    if stopped_reason != "fixpoint":
+        return verification_incomplete, None
+    if verification_incomplete or deferred:
+        return (
+            False,
+            "Verification bounded to top-N by convergence policy; "
+            f"{verified_count} verified, {deferred} leads deferred unverified",
+        )
+    return False, None
 
 
 class SourceHuntRunner:
@@ -282,6 +400,7 @@ class SourceHuntRunner:
         shard_entry_points: bool | None = None,  # None = auto (deep depth)
         min_shard_rank: int = 4,
         min_project_loc: int = 50_000,
+        max_steps_without_progress: int = 8,
         seed_corpus_sources: list[str] | None = None,
         enable_findings_pool: bool = True,
         historical_db_path: Any = None,
@@ -301,6 +420,7 @@ class SourceHuntRunner:
         respect_gitignore: bool = False,
         live: bool = False,
         sandbox_cpus: float | None = None,
+        sandbox_memory_mb: int | None = None,
         *,
         config: SourceHuntConfig | None = None,
         flow: str = "legacy",
@@ -320,6 +440,7 @@ class SourceHuntRunner:
         falsify: bool = True,
         stop_after: str | None = None,
         on_progress: SourceHuntProgressCallback | None = None,
+        trace_step_max_chars: int | None = None,
     ):
         # --- Resolve from SourceHuntConfig when provided ----------------------
         if config is not None:
@@ -426,6 +547,11 @@ class SourceHuntRunner:
             )
             min_shard_rank = min_shard_rank if min_shard_rank != 4 else h.min_shard_rank
             min_project_loc = min_project_loc if min_project_loc != 50_000 else h.min_project_loc
+            max_steps_without_progress = (
+                max_steps_without_progress
+                if max_steps_without_progress != 8
+                else h.max_steps_without_progress
+            )
             seed_corpus_sources = (
                 seed_corpus_sources if seed_corpus_sources is not None else h.seed_corpus_sources
             )
@@ -433,6 +559,12 @@ class SourceHuntRunner:
             campaign_hint = campaign_hint if campaign_hint is not None else h.campaign_hint
             gvisor_runtime = gvisor_runtime if gvisor_runtime is not None else h.gvisor_runtime
             sandbox_cpus = sandbox_cpus if sandbox_cpus is not None else h.sandbox_cpus
+            sandbox_memory_mb = (
+                sandbox_memory_mb if sandbox_memory_mb is not None else h.sandbox_memory_mb
+            )
+            trace_step_max_chars = (
+                h.trace_step_max_chars if trace_step_max_chars is None else trace_step_max_chars
+            )
             p = config.proof
             flow = flow if flow != "legacy" else p.flow
             proof_compile_commands = (
@@ -494,8 +626,17 @@ class SourceHuntRunner:
                 "repo_url is required — pass it directly or via "
                 "config=SourceHuntConfig(target=TargetConfig(repo_url=...))"
             )
+        if trace_step_max_chars is None:
+            trace_step_max_chars = 4096
+        if not isinstance(trace_step_max_chars, int) or isinstance(trace_step_max_chars, bool):
+            raise ValueError("trace_step_max_chars must be an integer")
+        trace_step_max_chars = max(0, trace_step_max_chars)
         if sandbox_cpus is not None and (not math.isfinite(sandbox_cpus) or sandbox_cpus < 0):
             raise ValueError("sandbox_cpus must be a finite number greater than or equal to 0")
+        if sandbox_memory_mb is not None and (
+            type(sandbox_memory_mb) is not int or not 512 <= sandbox_memory_mb <= 16384
+        ):
+            raise ValueError("sandbox_memory_mb must be an integer between 512 and 16384")
         normalized_target_files = self._normalize_target_files(target_files or ())
         target_window_lines = 480 if target_window_lines is None else target_window_lines
         if type(target_window_lines) is not int or not 40 <= target_window_lines <= 500:
@@ -510,8 +651,19 @@ class SourceHuntRunner:
             raise ValueError("target_files cannot be combined with entry-point sharding")
         if normalized_target_files and (enable_subsystem_hunt or subsystem_paths):
             raise ValueError("target_files cannot be combined with subsystem hunting")
-        if flow not in {"legacy", "proof"}:
-            raise ValueError("flow must be 'legacy' or 'proof'")
+        if flow not in {"legacy", "proof", "recursive"}:
+            raise ValueError("flow must be 'legacy', 'proof', or 'recursive'")
+        if flow == "recursive" and (
+            budget_usd > 0.0 or tier_budget is not None or subsystem_budget_usd > 0.0
+        ):
+            # §1: the recursive flow is a budget-free, local-only menu — it runs
+            # to a fixpoint (or the iteration safety valve), never a spend cap.
+            # Reject a stray budget explicitly rather than silently ignoring it,
+            # so an operator is never misled into thinking a cap is in effect.
+            raise ValueError(
+                "recursive flow is budget-free; omit budget_usd / tier_budget / "
+                "subsystem_budget_usd"
+            )
         if checkpoint is not None and flow != "legacy":
             raise ValueError("checkpoint restoration is currently supported only for legacy flow")
         if stop_after is not None and flow != "legacy":
@@ -620,6 +772,7 @@ class SourceHuntRunner:
         self._exploit_mode = exploit_mode
         self._starting_band_override = starting_band
         self._redundancy_override = redundancy_override
+        self._max_steps_without_progress = max_steps_without_progress
         self._shard_entry_points_override = shard_entry_points
         self._min_shard_rank = min_shard_rank
         self._min_project_loc = min_project_loc
@@ -631,6 +784,7 @@ class SourceHuntRunner:
         self._no_per_file_hunt = no_per_file_hunt
         self._no_rank = no_rank or bool(self._target_files)
         self._stop_after = stop_after
+        self._trace_step_max_chars = trace_step_max_chars
         self._subsystem_budget_usd = subsystem_budget_usd
         self._subsystem_max_parallel = subsystem_max_parallel
         # None = library default (DEFAULT_MAX_FILES_PER_SUBSYSTEM for auto
@@ -642,6 +796,7 @@ class SourceHuntRunner:
         self._enable_behavior_monitor = enable_behavior_monitor
         self._enable_artifact_store = enable_artifact_store
         self._sandbox_cpus = None if sandbox_cpus is None else float(sandbox_cpus)
+        self._sandbox_memory_mb = sandbox_memory_mb
         self._gvisor_runtime = self._check_runtime_available(gvisor_runtime)
         self._preprocessing = preprocessing
         self._enable_semgrep = enable_semgrep
@@ -985,6 +1140,7 @@ class SourceHuntRunner:
             symbols=tuple(symbols),
             finding_ids=tuple(finding_ids),
             error=error,
+            progress=progress,
         )
         EventBus().emit_sourcehunt_stage(
             SourcehuntStagePayload(
@@ -996,6 +1152,12 @@ class SourceHuntRunner:
                 cost_usd=cost_usd,
                 detail=detail,
                 progress=progress,
+                type=prog.type,
+                file_count=len(files),
+                symbol_count=len(symbols),
+                finding_id_count=len(finding_ids),
+                error_code=(error.get("code") or error.get("type")) if error else None,
+                error_message=error.get("message") if error else None,
             )
         )
         if self._on_progress is not None:
@@ -1080,19 +1242,23 @@ class SourceHuntRunner:
         return summary
 
     def run(self) -> SourceHuntResult:
+        from clearwing.observability.otel import force_flush
         from clearwing.ui.llm_activity import llm_activity_panel
 
         self._ensure_spend_ledger()
-        with llm_activity_panel(
-            live=self._live,
-            budget_usd=self.budget_usd or None,
-            spend_ledger=self._spend_ledger,
-            trace_context=lambda: (
-                getattr(self, "_otel_trace_id", None),
-                getattr(self, "_otel_span_id", None),
-            ),
-        ):
-            return asyncio.run(self.arun())
+        try:
+            with llm_activity_panel(
+                live=self._live,
+                budget_usd=self.budget_usd or None,
+                spend_ledger=self._spend_ledger,
+                trace_context=lambda: (
+                    getattr(self, "_otel_trace_id", None),
+                    getattr(self, "_otel_span_id", None),
+                ),
+            ):
+                return asyncio.run(self.arun())
+        finally:
+            force_flush()
 
     async def _arun_proof_flow(self) -> SourceHuntResult:
         """Run the proof-carrying engine and adapt its typed output."""
@@ -1151,6 +1317,7 @@ class SourceHuntRunner:
                 falsify=self._falsify,
                 gvisor_runtime=self._gvisor_runtime,
                 sandbox_cpus=self._sandbox_cpus,
+                sandbox_memory_mb=self._sandbox_memory_mb,
                 evaluation_hints=evaluation_hints,
             ),
             model_client_factory=model_client,
@@ -1259,6 +1426,485 @@ class SourceHuntRunner:
             budget_usd=self.budget_usd,
         )
 
+    def _recursive_artifact_id(self) -> str:
+        """Stable artifact identity for prepare-cache / hunt-ledger reuse.
+
+        Keyed by repository + branch so a later recursive run over the same
+        source reuses prior preprocess/verdict state (the whole point of the
+        no-budget local menu: never re-pay for analysis already done).
+        """
+        import hashlib
+
+        basis = f"{self.repo_url}@{self.branch or ''}".encode()
+        return "art-" + hashlib.sha256(basis).hexdigest()[:24]
+
+    async def _recursive_hunt_unit(
+        self,
+        unit: Any,
+        *,
+        file_target: FileTarget,
+        repo_path: str,
+        hunter_llm: Any,
+        findings_pool: Any,
+        callgraph: Any,
+        pipeline_status: PipelineStatus,
+    ) -> UnitHuntResult:
+        """Hunt + adversarially verify a single unit (file).
+
+        Reuses the exact HunterPool construction (via ``_build_hunter_pool``)
+        and the staged verifier (``_verify``), so a recursive unit is analysed
+        with the same machinery as the staged flow — just one file at a time,
+        driven by the recursive orchestrator's priority queue.
+        """
+        from .recursive_hunt_adapter import UnitHuntResult
+
+        _conf = {"high": 0.9, "medium": 0.6, "low": 0.3}
+
+        try:
+            pool = self._build_hunter_pool(
+                files=[file_target],
+                repo_path=repo_path,
+                hunter_llm=hunter_llm,
+                work_cache=None,
+                seeded_by_file={},
+                semgrep_hints_by_file={},
+                entry_points_by_file={},
+                seed_corpus_by_file={},
+                findings_pool=findings_pool,
+                callgraph=callgraph,
+            )
+            findings = await pool.arun()
+        except Exception:
+            logger.warning("recursive: hunt failed for %s", unit.file_path, exc_info=True)
+            return UnitHuntResult("error", 0.0)
+
+        if not findings:
+            return UnitHuntResult("benign", 0.6)
+
+        self._recursive_all_findings.extend(findings)
+
+        to_verify, deferred, self._recursive_verify_budget = (
+            _select_recursive_findings_for_verification(
+                findings,
+                self._recursive_verify_seen,
+                self._recursive_verify_budget,
+            )
+        )
+        self._recursive_verify_deferred += deferred
+
+        if not to_verify:
+            # Duplicate and over-budget findings remain visible in the report;
+            # they simply do not consume another verifier call.
+            return UnitHuntResult(
+                "finding",
+                0.5,
+                [finding.id for finding in findings],
+                [str(finding.file or "") for finding in findings],
+            )
+
+        try:
+            vres = await self._verify(
+                to_verify, repo_path=repo_path, pipeline_status=pipeline_status
+            )
+            verified = list(vres.verified)
+        except Exception:
+            logger.warning("recursive: verify failed for %s", unit.file_path, exc_info=True)
+            # Unverified but present: still a finding, at reduced confidence.
+            return UnitHuntResult(
+                "finding",
+                0.5,
+                [f.id for f in findings],
+                [str(f.file or "") for f in findings],
+            )
+
+        if not verified:
+            return UnitHuntResult("benign", 0.6)
+
+        self._recursive_all_verified.extend(verified)
+        conf = max((_conf.get(f.confidence, 0.5) for f in verified), default=0.5)
+        return UnitHuntResult(
+            "finding",
+            conf,
+            [f.id for f in verified],
+            [str(f.file or "") for f in verified],
+        )
+
+    async def _arun_recursive_flow(self) -> SourceHuntResult:
+        """Recursive SourceHunt (§6): local-only, no-budget, tag-driven priority
+        with callgraph deepening and a resumable, watchdog-guarded loop.
+
+        Preprocess runs semantic sink-class detection + full analysis (see
+        ``_preprocess``); the ranker lifts genuine sinks to the top; then the
+        :class:`RecursiveOrchestrator` drives per-unit hunt+verify, deepening
+        into callgraph neighbours of every finding until the frontier is empty.
+        """
+        import asyncio
+
+        from .hunt_ledger import (
+            HuntLedger,
+            HuntUnit,
+            SalvagePolicy,
+            SqliteHuntLedgerStore,
+            VerdictContext,
+        )
+        from .prepare_cache import PREPROCESS_SCHEMA_VERSION, compute_source_digest
+        from .recursive_hunt_adapter import RecursiveHuntFn
+        from .recursive_orchestrator import (
+            RecursiveOrchestrator,
+            SqliteCheckpointStore,
+        )
+        from .sink_class_detectors import DETECTOR_SET_VERSION
+
+        start_time = time.monotonic()
+        self._ensure_output_dir_layout()
+        self._ensure_spend_ledger()
+        pipeline_status = PipelineStatus()
+        self._recursive_all_findings: list[Finding] = []
+        self._recursive_all_verified: list[Finding] = []
+        # Verification is bounded across the complete recursive run. Unique
+        # overflow findings remain in the report as unverified evidence.
+        self._recursive_verify_seen: set[tuple[str, int, str]] = set()
+        try:
+            self._recursive_verify_budget = int(
+                os.environ.get("CLEARWING_RECURSIVE_VERIFY_TOPN", "24")
+            )
+        except ValueError:
+            self._recursive_verify_budget = 24
+        self._recursive_verify_deferred = 0
+
+        # Recursive analysis concentrates on shipping source by default. The
+        # directory set is configurable, and the scope-all flag disables both
+        # directory and filename-stem filtering.
+        default_excludes = (
+            "test,tests,testing,fuzz,fuzzing,example,examples,sample,samples,"
+            "vendor,vendored,third_party,third-party,3rdparty,external,deps,"
+            "docs,doc,benchmark,benchmarks,bench,.github,node_modules"
+        )
+        self._recursive_exclude_dirs = {
+            directory.strip().lower()
+            for directory in os.environ.get(
+                "CLEARWING_RECURSIVE_EXCLUDE_DIRS", default_excludes
+            ).split(",")
+            if directory.strip()
+        }
+        if os.environ.get("CLEARWING_RECURSIVE_SCOPE_ALL") in ("1", "true", "yes"):
+            self._recursive_exclude_dirs = set()
+        self._recursive_exclude_file_stems: tuple[str, ...] = (
+            "_test",
+            "_tests",
+            "_fuzzer",
+            "_fuzz",
+            "_benchmark",
+            "_bench",
+            "_example",
+            "_demo",
+        )
+        logger.info(
+            "Recursive sourcehunt session %s starting on %s", self._session_id, self.repo_url
+        )
+        self._instrumentation.record(
+            "run",
+            stage="run",
+            status="started",
+            metadata={"flow": self._flow, "repository": self.repo_url},
+        )
+
+        try:
+            self._preflight_budget_clients()
+
+            # 1. Preprocess (semantic sink-class detection forced on).
+            self._emit_stage("preprocess", "started")
+            preprocess_result = self._filter_target_files(self._preprocess())
+            repo_path = preprocess_result.repo_path
+            files = preprocess_result.file_targets
+
+            def scope_excluded(path: str) -> bool:
+                return _recursive_scope_excluded(
+                    path,
+                    self._recursive_exclude_dirs,
+                    self._recursive_exclude_file_stems,
+                )
+
+            if self._recursive_exclude_dirs:
+                kept = [target for target in files if not scope_excluded(target.get("path", ""))]
+                dropped = len(files) - len(kept)
+                if kept:
+                    files = kept
+                    logger.info(
+                        "Recursive scope filter: kept %d files, excluded %d",
+                        len(kept),
+                        dropped,
+                    )
+                else:
+                    logger.warning(
+                        "Recursive scope filter would exclude every file; keeping the unfiltered set"
+                    )
+            self._recursive_scope_excluded = scope_excluded
+            preprocess_result.file_targets = files
+            files_ranked = len(files)
+            callgraph = preprocess_result.callgraph
+            self._emit_stage("preprocess", "completed", detail=f"{files_ranked} files")
+
+            # 2. Rank (tag-driven sink boost already wired into Ranker).
+            stage_files = [ft.get("path", "") for ft in files]
+            self._emit_stage("rank", "started", files=stage_files)
+            files = await self._rank(files, pipeline_status, stage_files)
+            preprocess_result.file_targets = files
+            self._emit_stage("rank", "completed", files=stage_files)
+
+            # Recursive verification needs the same isolated sandbox factory as
+            # the staged flow. Startup failure is recorded and degrades evidence
+            # rather than discarding the findings already produced.
+            try:
+                self._ensure_sandbox_factory(repo_path, files)
+            except Exception:
+                logger.warning(
+                    "recursive: verification sandbox init failed; findings will be reported unverified",
+                    exc_info=True,
+                )
+
+            # Build the unit index and priority-ordered seed frontier.
+            by_path: dict[str, FileTarget] = {ft.get("path", ""): ft for ft in files}
+            artifact_id = self._recursive_artifact_id()
+
+            def _digest(ft: FileTarget) -> str:
+                try:
+                    data = (Path(repo_path) / ft.get("path", "")).read_bytes()
+                except Exception:
+                    data = b""
+                return compute_source_digest([(ft.get("path", ""), data)])
+
+            digests: dict[str, str] = {p: _digest(ft) for p, ft in by_path.items()}
+
+            def unit_for_path(path: str):
+                if self._recursive_scope_excluded(path):
+                    return None
+                ft = by_path.get(path)
+                if ft is None:
+                    return None
+                return HuntUnit(artifact_id, digests.get(path, ""), path)
+
+            seed_units: list[tuple[float, HuntUnit]] = []
+            for ft in files:
+                path = ft.get("path", "")
+                u = unit_for_path(path)
+                if u is not None:
+                    seed_units.append((float(ft.get("priority", 0.0)), u))
+
+            # Findings pool (local, on-disk) for cross-unit dedup.
+            findings_pool = None
+            if self._enable_findings_pool:
+                from .findings_pool import FindingsPool
+
+                findings_pool = FindingsPool(
+                    checkpoint_path=Path(self.output_dir) / self._session_id / "findings_pool.jsonl"
+                )
+
+            hunter_llm = self._get_native_client("hunter", self.hunter_llm, budget_stage="hunt")
+
+            # 3. Recursive hunt loop. The orchestrator is synchronous (heapq +
+            #    watchdog threads); run it off the event loop and marshal each
+            #    async per-unit hunt back onto THIS loop so the LLM/sandbox
+            #    clients stay on the loop they were created on.
+            main_loop = asyncio.get_running_loop()
+
+            def hunt_and_verify(unit):
+                ft = by_path.get(unit.file_path)
+                if ft is None:
+                    from .recursive_hunt_adapter import UnitHuntResult
+
+                    return UnitHuntResult("error", 0.0)
+                fut = asyncio.run_coroutine_threadsafe(
+                    self._recursive_hunt_unit(
+                        unit,
+                        file_target=ft,
+                        repo_path=repo_path,
+                        hunter_llm=hunter_llm,
+                        findings_pool=findings_pool,
+                        callgraph=callgraph,
+                        pipeline_status=pipeline_status,
+                    ),
+                    main_loop,
+                )
+                return fut.result()
+
+            hunt_fn = RecursiveHuntFn(
+                hunt_and_verify=hunt_and_verify,
+                unit_for_file=unit_for_path,
+                callgraph=callgraph,
+            )
+
+            # §4a/§1: persist the ledger across runs so R1 (exclusion) and R2
+            # (salvage) take effect, under a tenant/namespace-scoped directory so
+            # two tenants never share verdicts for the same artifact (units are
+            # also key-scoped by artifact_id + source_digest + path[+symbol]).
+            # Per-store env override still wins (mounted volume / shared DB).
+            from .recursive_stores import recursive_store_path
+
+            ledger_path = recursive_store_path(
+                self.output_dir,
+                "hunt_ledger.db",
+                override=os.environ.get("CLEARWING_HUNT_LEDGER_PATH"),
+            )
+            Path(ledger_path).parent.mkdir(parents=True, exist_ok=True)
+            ledger = HuntLedger(SqliteHuntLedgerStore(ledger_path), SalvagePolicy())
+            context = VerdictContext(
+                model_id=str(self.hunter_llm or ""),
+                detector_set_version=DETECTOR_SET_VERSION,
+                analysis_config_version=PREPROCESS_SCHEMA_VERSION,
+                verifier_confidence=0.8,
+            )
+            # §10.1: persistent, cross-process checkpoint keyed by the artifact
+            # (stable across restarts), so a run interrupted by a crash/OOM/
+            # container restart resumes from its last checkpoint on the next
+            # invocation. A completed (fixpoint) run deletes its checkpoint, so
+            # a fresh run over the same source starts clean.
+            checkpoint_path = recursive_store_path(
+                self.output_dir,
+                "recursion_checkpoint.db",
+                override=os.environ.get("CLEARWING_RECURSION_CHECKPOINT_PATH"),
+            )
+            Path(checkpoint_path).parent.mkdir(parents=True, exist_ok=True)
+            checkpoint_store = SqliteCheckpointStore(checkpoint_path)
+            run_id = self._recursive_artifact_id()
+
+            # §10.2 watchdog: the per-unit hunt runs in-process on a HunterPool
+            # (sandbox = dind container), not as a `clearwing sourcehunt`
+            # subprocess, so the operative zombie defence is the orchestrator's
+            # hard timeout (unit_hard_timeout) → abandon → ledger error →
+            # bounded retry → quarantine (all wired + tested), plus the
+            # process-wide ContainerRegistry atexit safety net.
+            #
+            # Optional (opt-in) label-scoped container reclaim: with
+            # CLEARWING_RECURSIVE_UNIT_KILL set, tag this run's sandboxes with a
+            # unique label (clearwing.recursive_run=<run_id>) and, on a hard
+            # timeout, force-remove containers carrying that label — reclaiming a
+            # zombie unit's sandbox faster than the atexit net. The label is
+            # unique per run, so a kill never reaps another run's containers. Off
+            # by default (log-only), keeping existing behaviour unchanged; it
+            # relies on one recursive run per bridge process (see design §10.2 /
+            # remaining-tasks doc for the per-unit-label follow-up).
+            unit_kill = os.environ.get("CLEARWING_RECURSIVE_UNIT_KILL", "").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+                "on",
+            )
+            run_label = f"clearwing.recursive_run={run_id}"
+            if unit_kill:
+                os.environ["CLEARWING_SANDBOX_EXTRA_LABELS"] = run_label
+
+            def _recursive_kill(unit: Any) -> None:
+                leaked = ""
+                try:
+                    from ..sandbox.registry import ContainerRegistry
+
+                    leaked = f" active_sandboxes={ContainerRegistry.get().active_count}"
+                except Exception:
+                    pass
+                logger.warning(
+                    "recursive watchdog: unit %s exceeded hard timeout; abandoned "
+                    "and marked error for bounded retry.%s",
+                    getattr(unit, "file_path", unit),
+                    leaked,
+                )
+                if not unit_kill:
+                    return
+                try:
+                    from ..sandbox.dind import get_subprocess_env
+                    from ..sandbox.sandbox_kill import kill_by_label
+
+                    res = kill_by_label(run_label, env=get_subprocess_env())
+                    if res.removed:
+                        logger.warning(
+                            "recursive watchdog: force-removed %d sandbox container(s) for %s",
+                            len(res.removed),
+                            run_label,
+                        )
+                    if res.errors:
+                        logger.warning("recursive watchdog: kill errors: %s", res.errors)
+                except Exception:  # noqa: BLE001 - kill is best-effort
+                    logger.warning("recursive watchdog: label-scoped kill failed", exc_info=True)
+
+            orchestrator = RecursiveOrchestrator(
+                ledger,
+                hunt_fn,
+                context,
+                checkpoint_store=checkpoint_store,
+                kill_fn=_recursive_kill,
+            )
+            resume = orchestrator.has_resumable(run_id)
+            if resume:
+                logger.info(
+                    "Recursive resume: found an unfinished checkpoint for %s — resuming",
+                    run_id,
+                )
+
+            self._emit_stage(
+                "hunt",
+                "started",
+                files=stage_files,
+                detail=("resuming" if resume else "fresh"),
+            )
+            run_result = await asyncio.to_thread(
+                orchestrator.run, run_id, seed_units, resume=resume
+            )
+            logger.info(
+                "Recursive run: hunted=%d excluded=%d findings=%d errors=%d reason=%s",
+                run_result.hunted,
+                run_result.excluded,
+                len(run_result.findings),
+                run_result.errors,
+                run_result.stopped_reason,
+            )
+            self._emit_stage(
+                "hunt",
+                "completed",
+                findings_so_far=len(self._recursive_all_findings),
+                detail=(
+                    f"hunted={run_result.hunted} excluded={run_result.excluded} "
+                    f"reason={run_result.stopped_reason}"
+                ),
+            )
+
+            # Recursive deepening can emit the same lead repeatedly. Keep the
+            # strongest record for each stable key and surface the best evidence
+            # first without changing detection or verification decisions.
+            all_findings = _dedup_rank_recursive_findings(self._recursive_all_findings)
+            verified = _dedup_rank_recursive_findings(self._recursive_all_verified)
+
+            self._verification_incomplete, degraded_detail = _recursive_fixpoint_completion(
+                run_result.stopped_reason,
+                self._verification_incomplete,
+                self._recursive_verify_deferred,
+                len(verified),
+            )
+            if degraded_detail:
+                pipeline_status.record_degraded("verifier", degraded_detail)
+
+            return self._finalize_result(
+                start_time=start_time,
+                repo_path=repo_path,
+                findings=all_findings,
+                verified=verified,
+                exploited=[],
+                files_ranked=files_ranked,
+                files_hunted=run_result.hunted,
+                spent_per_tier={"A": 0.0, "B": 0.0, "C": 0.0},
+                band_stats=None,
+                findings_pool=findings_pool,
+                subsystems_hunted=0,
+                subsystem_spent_usd=0.0,
+                subsystem_status="skipped",
+                pipeline_status=pipeline_status,
+                potentials=[],
+            )
+        finally:
+            if self._preprocessor is not None:
+                self._preprocessor.cleanup()
+                self._preprocessor = None
+            self._finalize_instrumentation("completed")
+
     def _read_proof_manifest(self, session_id: str) -> dict[str, Any]:
         """Capture the proof manifest before final spend-ledger checkpointing."""
 
@@ -1331,6 +1977,8 @@ class SourceHuntRunner:
                 return await self._arun_proof_flow()
             finally:
                 self._finalize_instrumentation("failed")
+        if self._flow == "recursive":
+            return await self._arun_recursive_flow()
         start_time = time.monotonic()
         self._ensure_output_dir_layout()
         self._ensure_spend_ledger()
@@ -1587,7 +2235,7 @@ class SourceHuntRunner:
             subsystems_hunted = hunt_result.subsystems_hunted
             subsystem_spent = hunt_result.subsystem_spent_usd
 
-            if self._target_files and not hunt_result.target_plan_completed:
+            if not hunt_result.target_plan_completed:
                 self._target_plan_incomplete = True
                 if historical_db is not None:
                     historical_db.close()
@@ -1596,7 +2244,7 @@ class SourceHuntRunner:
                         stage,
                         "skipped",
                         findings_so_far=len(all_findings),
-                        detail="Explicit target window plan was incomplete",
+                        detail="Hunter work was incomplete",
                         files=stage_files,
                         finding_ids=[finding.id for finding in all_findings],
                     )
@@ -2403,6 +3051,7 @@ class SourceHuntRunner:
                 sandbox_manager=self._sandbox_manager,
                 session_id=self._session_id + "-v",
                 specialist="verifier",
+                trace_step_max_chars=self._trace_step_max_chars,
             )
             return sandbox, ctx, build_verification_tools(ctx)
         except Exception:
@@ -2843,6 +3492,65 @@ class SourceHuntRunner:
         ]
 
     @tracer.chain(name="Hunt")
+    def _build_hunter_pool(
+        self,
+        *,
+        files: list[FileTarget],
+        repo_path: str,
+        hunter_llm: Any,
+        work_cache: Any,
+        seeded_by_file: dict[str, dict],
+        semgrep_hints_by_file: dict[str, list[dict]],
+        entry_points_by_file: dict,
+        seed_corpus_by_file: dict,
+        findings_pool: Any,
+        callgraph: Any,
+    ) -> HunterPool:
+        """Construct a HunterPool for the given file set.
+
+        Single construction site shared by the staged hunt (whole ranked set)
+        and the recursive flow (one unit at a time), so the two paths cannot
+        drift in the many pool options.
+        """
+        return HunterPool(
+            HuntPoolConfig(
+                files=files,
+                repo_path=repo_path,
+                sandbox_factory=self.sandbox_factory,
+                sandbox_manager=self._sandbox_manager,
+                hunter_factory=None,
+                llm=hunter_llm,
+                work_cache=work_cache,
+                max_parallel=self.max_parallel,
+                budget_usd=self.budget_usd,
+                tier_budget=self.tier_budget,
+                session_id_prefix=self._session_id,
+                seeded_crashes_by_file=seeded_by_file,
+                semgrep_hints_by_file=semgrep_hints_by_file,
+                agent_mode=self._effective_agent_mode,
+                prompt_mode=self._prompt_mode,
+                campaign_hint=self._campaign_hint,
+                exploit_mode=self._exploit_mode,
+                starting_band=self._starting_band,
+                max_band=self._max_band,
+                redundancy_override=self._redundancy_override,
+                max_steps_without_progress=self._max_steps_without_progress,
+                entry_points_by_file=entry_points_by_file,
+                seed_corpus_by_file=seed_corpus_by_file,
+                shard_entry_points=self._shard_entry_points,
+                findings_pool=findings_pool,
+                trajectory_root=Path(self.output_dir) / self._session_id / "trajectories",
+                instrumentation=self._instrumentation,
+                explicit_target_windows=bool(self._target_files),
+                callgraph=callgraph,
+                diversify_order=(
+                    bool(os.environ.get("CLEARWING_RANK_DIVERSITY"))
+                    or os.path.exists("/opt/clearwing/.rank-diversity")
+                ),
+                trace_step_max_chars=self._trace_step_max_chars,
+            )
+        )
+
     async def _hunt(
         self,
         *,
@@ -2874,6 +3582,7 @@ class SourceHuntRunner:
             "subsystem_paths": sorted(self._subsystem_paths or []),
             "subsystem_budget_usd": self._subsystem_budget_usd,
             "subsystem_max_parallel": self._subsystem_max_parallel,
+            "trace_step_max_chars": self._trace_step_max_chars,
         }
         if self._target_files:
             options.update(
@@ -2976,37 +3685,17 @@ class SourceHuntRunner:
                 if self._checkpoint is not None
                 else None
             )
-            pool = HunterPool(
-                HuntPoolConfig(
-                    files=files,
-                    repo_path=repo_path,
-                    sandbox_factory=self.sandbox_factory,
-                    sandbox_manager=self._sandbox_manager,
-                    hunter_factory=None,
-                    llm=hunter_llm,
-                    work_cache=work_cache,
-                    max_parallel=self.max_parallel,
-                    budget_usd=self.budget_usd,
-                    tier_budget=self.tier_budget,
-                    session_id_prefix=self._session_id,
-                    seeded_crashes_by_file=seeded_by_file,
-                    semgrep_hints_by_file=semgrep_hints_by_file,
-                    agent_mode=self._effective_agent_mode,
-                    prompt_mode=self._prompt_mode,
-                    campaign_hint=self._campaign_hint,
-                    exploit_mode=self._exploit_mode,
-                    starting_band=self._starting_band,
-                    max_band=self._max_band,
-                    redundancy_override=self._redundancy_override,
-                    entry_points_by_file=entry_points_by_file,
-                    seed_corpus_by_file=seed_corpus_by_file,
-                    shard_entry_points=self._shard_entry_points,
-                    findings_pool=findings_pool,
-                    trajectory_root=Path(self.output_dir) / self._session_id / "trajectories",
-                    instrumentation=self._instrumentation,
-                    explicit_target_windows=bool(self._target_files),
-                    callgraph=callgraph,
-                )
+            pool = self._build_hunter_pool(
+                files=files,
+                repo_path=repo_path,
+                hunter_llm=hunter_llm,
+                work_cache=work_cache,
+                seeded_by_file=seeded_by_file,
+                semgrep_hints_by_file=semgrep_hints_by_file,
+                entry_points_by_file=entry_points_by_file,
+                seed_corpus_by_file=seed_corpus_by_file,
+                findings_pool=findings_pool,
+                callgraph=callgraph,
             )
             try:
                 result.findings = await pool.arun()
@@ -3029,16 +3718,16 @@ class SourceHuntRunner:
                         symbols=self._finding_symbols(result.findings),
                         finding_ids=[finding.id for finding in result.findings],
                     )
-                elif self._target_files and not target_plan_completed:
+                elif not target_plan_completed:
                     pipeline_status.record_degraded(
-                        "hunter_pool", "Explicit target plan did not complete every window"
+                        "hunter_pool", "Hunter work did not complete every target"
                     )
                     self._emit_stage(
                         "hunt",
                         "degraded",
                         findings_so_far=len(result.findings),
                         cost_usd=pool.total_spent,
-                        detail="Explicit target plan was incomplete",
+                        detail="Hunter work was incomplete",
                         files=stage_files,
                         finding_ids=[finding.id for finding in result.findings],
                     )
@@ -3074,7 +3763,9 @@ class SourceHuntRunner:
                 target_plan_completed = False
                 logger.warning("HunterPool run failed", exc_info=True)
                 pipeline_status.record_degraded(
-                    "hunter_pool", "Hunter phase produced no findings due to error"
+                    "hunter_pool",
+                    "Hunter work was incomplete due to error",
+                    error=f"{type(exc).__name__}: {exc}",
                 )
                 self._emit_stage(
                     "hunt",
@@ -3097,6 +3788,9 @@ class SourceHuntRunner:
             }
             result.files_hunted = pool.completed_target_count
         else:
+            target_plan_completed = not files
+            if files:
+                pipeline_status.record_degraded("hunter_pool", "Hunter work did not run")
             logger.info("HunterPool skipped; no LLM available")
             if not files:
                 hunt_status = "skipped"
@@ -3127,10 +3821,7 @@ class SourceHuntRunner:
 
         if self._checkpoint is None:
             raise RuntimeError("hunting requires a preprocessing checkpoint")
-        if self._target_files and not target_plan_completed:
-            # Target coverage is all-or-nothing at the stage-checkpoint level.
-            # A later resume must rerun the explicit window plan rather than
-            # treating partial coverage as complete.
+        if not target_plan_completed:
             self._checkpoint.hunt = None
             self._checkpoint.verification = None
             self._checkpoint.exploitation = None
@@ -3263,8 +3954,10 @@ class SourceHuntRunner:
                 campaign_hint=self._campaign_hint,
                 callgraph=callgraph,
                 max_files_in_prompt=self._subsystem_max_files,
+                max_steps_without_progress=self._max_steps_without_progress,
                 trajectory_root=Path(self.output_dir) / self._session_id / "trajectories",
                 instrumentation=self._instrumentation,
+                trace_step_max_chars=self._trace_step_max_chars,
             )
         )
         try:
@@ -3323,6 +4016,13 @@ class SourceHuntRunner:
             "subsystem_paths": sorted(self._subsystem_paths or []),
         }
         self._preprocess_restored = False
+        # Recursive flow runs semantic sink-class detection and forces full
+        # per-file analysis (no large-repo degradation to filename tags), so
+        # the tag-driven ranker can lift genuine memory-bug sinks to the top.
+        recursive = self._flow == "recursive"
+        if recursive:
+            options["detect_sink_classes"] = True
+            options["force_full_analysis"] = True
         self._preprocessor = Preprocessor(
             repo_url=self.repo_url,
             branch=self.branch,
@@ -3334,6 +4034,8 @@ class SourceHuntRunner:
             run_taint=options["run_taint"],
             respect_gitignore=self._respect_gitignore,
             subsystem_paths=self._subsystem_paths,
+            detect_sink_classes=recursive,
+            force_full_analysis=recursive,
         )
         repo_path: str | None = None
         if self._target_files:
@@ -3368,6 +4070,45 @@ class SourceHuntRunner:
             else:
                 raise ValueError("preprocess checkpoint is invalid or incompatible with this run")
 
+        # §4: Recursive flow reuses a cross-run, artifact-keyed prepare cache so
+        # a re-hunt of the same source at the same content skips the expensive
+        # preprocess (clone+enumerate+tag+callgraph/taint). Keyed by
+        # artifact_id + commit sha; content change ⇒ miss.
+        prepare_cache = None
+        cache_digest = ""
+        if recursive:
+            from .checkpoints import repository_commit_sha
+            from .prepare_cache import PrepareCache, SqlitePrepareCacheStore
+            from .recursive_stores import recursive_store_path
+
+            repo_path = repo_path or self._preprocessor.resolve_repository()
+            cache_digest = repository_commit_sha(repo_path) or ""
+            if cache_digest:
+                cache_path = recursive_store_path(
+                    self.output_dir,
+                    "prepare_cache.db",
+                    override=os.environ.get("CLEARWING_PREPARE_CACHE_PATH"),
+                )
+                Path(cache_path).parent.mkdir(parents=True, exist_ok=True)
+                prepare_cache = PrepareCache(SqlitePrepareCacheStore(cache_path))
+                artifact_id = self._recursive_artifact_id()
+                cached = prepare_cache.get(artifact_id, cache_digest)
+                if cached is not None:
+                    try:
+                        restored = PreprocessResult.from_checkpoint(cached, repo_path)
+                        self._preprocess_restored = True
+                        logger.info(
+                            "Recursive prepare-cache hit for %s@%s — skipping preprocess",
+                            artifact_id,
+                            cache_digest[:12],
+                        )
+                        return restored
+                    except (OSError, ValueError):
+                        logger.warning(
+                            "Recursive prepare-cache payload invalid; re-running preprocess",
+                            exc_info=True,
+                        )
+
         result = self._preprocessor.run(repo_path=repo_path)
         preprocess_checkpoint = PreprocessCheckpoint.from_result(result, options=options)
         if self._checkpoint is None:
@@ -3375,6 +4116,14 @@ class SourceHuntRunner:
         else:
             self._checkpoint.preprocess = preprocess_checkpoint
         self._dump_checkpoint()
+        if prepare_cache is not None and cache_digest:
+            try:
+                prepare_cache.put(
+                    self._recursive_artifact_id(), cache_digest, result.to_checkpoint()
+                )
+                logger.info("Recursive prepare-cache stored for commit %s", cache_digest[:12])
+            except Exception:  # noqa: BLE001 - cache write must never fail the run
+                logger.warning("Recursive prepare-cache write failed", exc_info=True)
         return result
 
     @tracer.chain(name="Rank")
@@ -3511,6 +4260,7 @@ class SourceHuntRunner:
                 languages=languages,
                 deep_agent_mode=use_deep,
                 default_cpus=self._sandbox_cpus,
+                default_memory_mb=self._sandbox_memory_mb or 4096,
                 gvisor_runtime=self._gvisor_runtime,
             )
             environment_ref = manager.prepare_environment()
@@ -3550,7 +4300,6 @@ class SourceHuntRunner:
         if use_deep:
             self.sandbox_factory = lambda **kw: manager.spawn(
                 writable_workspace=True,
-                memory_mb=kw.pop("memory_mb", 16384),
                 timeout_seconds=kw.pop("timeout_seconds", 30),
                 runtime=kw.pop("runtime", gvisor_rt),
                 **kw,

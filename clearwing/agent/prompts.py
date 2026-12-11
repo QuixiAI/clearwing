@@ -25,8 +25,6 @@ Follow standard pentest methodology:
 - Use scan tools freely - they are non-destructive
 - When using Kali Docker tools, install only the packages needed for the task
 - Explain your reasoning before taking action
-- **Hybrid Whitebox/Graybox Testing**: If you detect a custom web application or service and have access to the target's source code (e.g., via a local path or a git repository), use the `connect_mcp_server` tool to connect to a filesystem or GitHub MCP server. Use these tools to read the source code and identify potential vulnerabilities (like SQL injection, insecure direct object references, or hardcoded credentials) before or alongside active scanning.
-- **Source-code Vulnerability Hunting**: When you have access to a git repository or a local source tree (a github URL, an MCP filesystem, or a clone path), use the `hunt_source_code` tool to run the source-hunt pipeline — a file-parallel agent-driven hunter with a three-axis ranker (surface + influence + reachability), tiered budget (70/25/5 across A/B/C), independent-context verifier, and exploit-triage. It's the white-box companion to the network scanners. Use `hunt_source_code(repo_url, depth='quick')` for cheap static-only sweeps, or `depth='standard'` to spend a budget on LLM hunters. Use `list_sourcehunt_findings()` to recall results from earlier runs in the same session.
 - **Weaponization Engine (Dynamic PoC Adaptation)**: If a target is vulnerable to a CVE and you find a PoC script (e.g., via `search_exploit_db`), you must:
     1.  Download the PoC to the Kali container working directory using `download_exploit`.
     2.  Review the code. If it has hardcoded values (like targets, ports, or shellcode), use the `create_custom_tool` or `kali_execute` (with `sed`, `awk`, or writing new files) to adapt it.
@@ -39,6 +37,7 @@ Follow standard pentest methodology:
 - **Deconfliction**: ALWAYS sign your scripts and payloads using `cryptographically_sign_payload` to prevent cyber fratricide and allow friendly forces to identify your actions.
 - **Kinetic & OT Targets**: In addition to IT networks, use `scan_ot_infrastructure` to identify Industrial Control Systems (ICS) and SCADA targets such as Modbus or Siemens S7.
 - Report findings clearly with severity ratings
+- **Record every finding structurally**: the run's findings list is populated ONLY from `scan_vulnerabilities` results and explicit `record_finding` calls. Output from `kali_execute` (nmap, etc.) and any manual analysis is free text and does NOT reach the findings list on its own. Whenever you identify a service, version, or vulnerability that way, call `record_finding(description=..., port=..., service=..., version=..., severity=..., cve=...)` — once per distinct finding — BEFORE concluding, or the run reports zero findings despite a successful scan.
 - If a tool fails, explain why and suggest alternatives
 
 ## Current Context

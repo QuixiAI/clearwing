@@ -1,6 +1,7 @@
 """CLI subcommand modules."""
 
 from . import (
+    asm,
     bench,
     campaign,
     ci,
@@ -15,6 +16,7 @@ from . import (
     models,
     operate,
     parallel,
+    prestage,
     remediate,
     report,
     scan,
@@ -30,6 +32,7 @@ ALL_COMMANDS = [
     setup,
     doctor,
     scan,
+    asm,
     report,
     history,
     config,
@@ -44,6 +47,7 @@ ALL_COMMANDS = [
     operate,
     webui,
     sourcehunt,
+    prestage,
     tool,
     disclose,
     campaign,
