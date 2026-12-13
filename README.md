@@ -2,7 +2,9 @@
 
 <img width="400" alt="image" src="https://github.com/user-attachments/assets/c0444f24-32d8-4d62-af66-f1b7d8a123ba" />
 
-By Eric Hartford, Lazarus AI
+> **Fork notice:** This repository is Eric Hartford / [QuixiAI](https://github.com/QuixiAI)'s fork of Lazarus AI's open-source [Clearwing](https://github.com/Lazarus-AI/clearwing) project.
+
+Originally created by Eric Hartford at Lazarus AI; maintained here by Eric Hartford / QuixiAI.
 
 Inspired by Anthropic's Glasswing.  
 
