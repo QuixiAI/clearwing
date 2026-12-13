@@ -15,50 +15,76 @@ Together, Groq, DeepSeek, MiniMax, Gemini, any OpenAI-compatible endpoint).
 
 Clearwing is a dual-mode offensive-security tool:
 
-- **Network-pentest agent** — a ReAct-loop agent with 63 bind-tools
-  that scans live targets, detects services and vulnerabilities,
-  runs sandboxed Kali tools, attempts exploits (gated through a
-  human-approval guardrail), and writes reports to a persistent
-  knowledge graph.
+- **Network-pentest agent** — a ReAct-loop agent with ~100 bind-tools,
+  dual-graph exploration (Asset Graph + Exploration Graph with anchors),
+  coverage frontier & 5-point discovery gate, hypothesis/capability ledgers,
+  a dedicated Retester agent (negative control + 5-axis counter-argument),
+  fail-loop/poll-loop guards, BM25 Tool RAG, and human-in-the-loop
+  interception guardrails.
 - **Source-code hunter** — a file-parallel agent-driven
   pipeline that ranks source files, fans out per-file hunter agents
   (full-shell or constrained), uses ASan/UBSan crashes as ground
   truth, verifies findings with a 4-axis validator (REAL /
   TRIGGERABLE / IMPACTFUL / GENERAL), runs PoC stability checks
   across fresh containers, optionally generates validated patches,
-  and emits SARIF/markdown/JSON reports with explicit evidence levels
+  and emits SARIF/markdown/JSON/CSV reports with explicit evidence levels
   (`suspicion → static_corroboration → crash_reproduced →
   root_cause_explained → exploit_demonstrated → patch_validated`).
   Features three-band budget promotion, entry-point sharding for
   large files, cross-subsystem hunting, a shared findings pool with
-  root-cause deduplication, multi-turn agentic exploit development,
+  3-axis root-cause deduplication, multi-turn agentic exploit development,
   and human-in-the-loop exploit elaboration.
 - **N-day exploit pipeline** — given CVE IDs, builds the
   vulnerable version, develops working exploits, and validates
   against the patched version to confirm the fix.
-- **Reverse engineering pipeline** — decompiles closed-source
-  ELF binaries via Ghidra, reconstructs plausible source with an
-  LLM, then hunts vulnerabilities using a hybrid source + binary
-  validation approach.
+- **Reverse engineering pipeline & interactive Ghidra sidecar** — batch-decompiles
+  closed-source ELF binaries via Ghidra and reconstructs source with an LLM,
+  complemented by an opt-in zero-egress `internal: true` Ghidra REST sidecar
+  with SHA-256 upload deduplication and deterministic attack-surface ranking.
+- **Traffic recording proxy & immutable evidence store** — standalone MITM
+  HTTP(S) recording proxy with SQLite WAL, content-addressed blob spilling,
+  async trigram FTS5 search, WebSocket/SSE capture, HAR 1.2 round-trip
+  import/export, declarative rewrite rules, sandboxed tamper-hook VM,
+  loopback SOCKS5 TCP/UDP & Linux transparent TCP, a Chrome MV3 tab-capture
+  extension, and an immutable `md-zip` HTTP evidence store with a
+  zero-dependency offline verifier.
+- **Defense-in-depth isolation & interception** — per-task `internal: true`
+  network with a DNS-pinning HTTP/SOCKS5 egress proxy and dynamic Docker
+  bridge/NAT64 `Never`-CIDRs, bearer-authenticated runner separation,
+  Kubernetes per-task `NetworkPolicy` with active CNI probes, host-level
+  `egress-guard` overlay, Bash AST policy with `alwaysAllowDenylist`,
+  dial-time `PinnedDialer` + stateful per-host mutation leases, nonce-framed
+  untrusted tool outputs, and containerized stdio / SSRF-hardened remote MCP.
 - **Campaign orchestration** — runs sourcehunt across dozens or
   hundreds of repositories from a single YAML config with shared
   budget, checkpoint/resume, and aggregate reporting.
 - **Attack-surface management** — passive external discovery (subdomains,
-  cert transparency, Wayback, DNS/liveness), a scope-keyed asset inventory with
-  delta detection, continuous monitoring with Slack/webhook alerts on new
-  assets, KEV/EPSS-prioritized findings, and mass sweeps that feed the scanners.
-  See [`docs/asm.md`](docs/asm.md).
-- **Responsible disclosure** — human-in-the-loop validation
-  workflow with MITRE/HackerOne template generation, SHA-3
-  cryptographic commitments for provable priority, timeline
-  tracking, and batched disclosure.
+  cert transparency, Wayback, DNS/liveness), a scope-keyed asset inventory
+  with `approved_by_operator` anti-scope-drift governance, cooldown-deduped
+  async DNS/HTTP enrichment with resolver hygiene, delta detection,
+  reliable multi-channel notifications (Slack, Telegram, Email, DingTalk,
+  Feishu, WeCom, Webhook with SSRF guards and digest batching),
+  KEV/EPSS-prioritized findings, and mass sweeps. See [`docs/asm.md`](docs/asm.md).
+- **Responsible disclosure & VDP review** — human-in-the-loop validation
+  workflow with MITRE/HackerOne template generation, SHA-3 cryptographic
+  commitments for provable priority, timeline tracking, batched disclosure,
+  and a 7-criterion VDP pre-submission reviewer.
 - **Policy-gated remediation** — standalone typed fix DTOs, report-only or
   transactional apply modes, encrypted rollback snapshots, a host-enforced
   kill switch, sandboxed PoC replay, and an independent three-persona
   fix-quality panel.
-- **Benchmarking & evaluation** — OSS-Fuzz crash severity
-  ladder for model comparison, and an A/B testing framework for
-  measuring whether preprocessing helps or hurts finding quality.
+- **Operator console, live control & cold archives** — fail-closed FastAPI
+  console with HS256 JWT auth, CSP headers, header-only `fetch` SSE with
+  `Last-Event-ID` catch-up, `/btw` non-mutating side-questions, detached
+  worker live steering, opt-in shared browser CAPTCHA/2FA takeover,
+  Telegram ChatBridge with single-use SHA-256 approval nonces, AES-256-GCM
+  secret sealing, and SSE-encrypted S3 `.tar.zst` cold task archival.
+- **Benchmarking, evaluation & PR review gating** — OSS-Fuzz crash severity
+  ladder, live black-box L3 web benchmarks (XBOW/DrostBench with per-build
+  random UUID flags, 4-gate partial credit, Wilson 95% CIs, anti-self-judge
+  and 3-case falsification battery), preprocessing A/B evaluation, and
+  AI PR review gating (default-branch-only config, Scan vs. Gate outcome
+  separation, `!fp`/`!accepted_risk` triage recomputation).
 
 **Authorized use only.** Clearwing is a dual-use offensive-security
 tool. Run it only against targets you own or have explicit written
@@ -294,33 +320,96 @@ typed runtime manifest, and explains every proof artifact. Follow
 evaluation results. See [`docs/providers.md`](docs/providers.md) for managed
 and self-hosted provider configuration.
 
+## Security, Isolation, Traffic & Operator Platform
+
+Clearwing pairs its scanning and source-hunting engines with production-grade
+execution isolation, evidence integrity, and operator controls:
+
+- **LLM reliability & cache efficiency** (`clearwing/llm/`, `clearwing/observability/`):
+  process-wide `LLMPool` failover with SQLite-persisted circuit breakers,
+  safe-window streaming failover, context-window filtering, health-neutral
+  safety-refusal failover, endpoint-specific prompt-cache affinity with HTTP 410
+  binding recovery, `DynamicBoundary` static/dynamic prompt splitting, and
+  always-on size-only `llm_context` telemetry with pro-rata token attribution.
+- **Runtime guardrails & intercept engine** (`clearwing/safety/intercept/`, `clearwing/agent/`):
+  deterministic `FailLoopDetector` / `PollLoopDetector`, symlink-safe
+  `ToolOutputSpiller`, nonce-framed `DataEnvelope` untrusted-output boundaries,
+  `[Clearwing platform control, not target defense]` anti-evasion framing,
+  priority-ordered `DENY > ASK > ALLOW` rules with sticky `human_only` asks and
+  Turbo mode, Bash AST compound-command matching with `ALWAYS_ALLOW_DENYLIST`,
+  8-axis closed-question LLM judge, dial-time `PinnedDialer` + `RedirectCheck`,
+  pre-mutation baseline gate & per-host mutation leases, and origin-pinned
+  assessment User-Agent with offline WAF log corroboration (`scripts/assessment_waf_check.py`).
+- **Hardened sandboxes & egress containment** (`clearwing/sandbox/`, `deploy/egress-guard/`):
+  per-task `internal: true` networks behind a DNS-pinning HTTP/SOCKS5 egress
+  proxy with dynamic Docker bridge/gateway + NAT64 `Never`-CIDRs and
+  worker-unreadable JSONL audit logs, bearer-authenticated runner separation
+  (`CLEARWING_SANDBOX_MODE=required`), `/proc` UID-scan kill-switch +
+  captured-ID timeout teardown, strict exec env/argv validation + read-only
+  `PYTHONPYCACHEPREFIX`, Kubernetes per-task `NetworkPolicy` with 4 active CNI
+  enforcement probes, bounded SOCKS5 `nmap` shim, opt-in `dnsmasq`/`ipset`
+  `DOCKER-USER` firewall overlay, startup isolation self-test, and
+  `scrub_secret_env()`.
+- **Traffic recording, evidence & wordlists** (`clearwing/traffic/`, `clearwing/evidence/`, `extension/`, `clearwing/wordlists/`):
+  `O_NOFOLLOW` local MITM CA, SQLite WAL + content-addressed blob spilling +
+  crash-safe async contentless FTS5 trigram search, WS/SSE capture, HAR 1.2
+  round-trip import/export, nonce-gated replay, declarative 2-phase rewrite
+  rules with keyed-HMAC trace tainting, sandboxed AST `TamperHookVM`,
+  `EgressGovernor` noise profiles (`off | quiet | balanced | aggressive`) with
+  singleflight GET coalescing and JS bot-checkpoint detection, loopback SOCKS5
+  TCP/UDP + Linux `SO_ORIGINAL_DST` transparent TCP, Chrome MV3 tab-capture
+  extension, immutable `fsync`'d HTTP evidence store with offline `md-zip`
+  verifier, and curated offline micro-wordlists + SHA-256-pinned fetcher
+  (`scripts/fetch_wordlists.py`).
+- **Exploration rigor, knowledge & RSI** (`clearwing/data/`, `clearwing/knowledge/`, `clearwing/mcp/`, `clearwing/ghidra/`):
+  SQLite-backed `ExplorationGraph` anchored to assets, host/lineage worker
+  projection, shared worker trace search, cold-graph compaction, hierarchical
+  wrap-up budgets, Active-SLAM `CoverageFrontier`, 5-point `DiscoveryGate`,
+  `HypothesisStore`, `CapabilityLedger`, `RetesterAgent`, deterministic
+  evidence-gated RSI Loop B lessons (`CLEARWING_RSI_LESSONS=off|shadow|inject`)
+  governed by [`docs/rsi-contract.md`](docs/rsi-contract.md), embedded offline
+  MITRE ATT&CK / OWASP WSTG / MITRE CWE knowledge pack, containerized stdio MCP
+  via admin-only profiles, SSRF-hardened Streamable HTTP/SSE remote MCP client,
+  and an opt-in zero-egress Ghidra REST sidecar (`deploy/docker-compose.ghidra.yml`).
+- **Operator console, remote control & durable storage** (`clearwing/ui/web/`, `clearwing/chatbridge/`, `clearwing/notify/`, `clearwing/archive/`):
+  fail-closed permission-registered FastAPI routes, HS256 JWT + first-boot
+  setup token + login rate limiting, `img-src 'self' data: blob:` CSP,
+  header-only `fetch` SSE with `Last-Event-ID` cursor catch-up and
+  `ActivityOutbox`, Asset DSL search, `@[kind#id]` mentions, `/btw`
+  side-questions, detached worker steering, opt-in shared browser CAPTCHA/2FA
+  takeover, inbound Telegram ChatBridge with single-use SHA-256 approval nonces,
+  7-channel reliable notification engine with dial-time SSRF guard and digest
+  batching, forward-only SHA-256 DB migrations, AES-256-GCM secret sealing with
+  atomic rotation (`scripts/rotate_secrets.py`), and SSE-encrypted S3 `.tar.zst`
+  cold task archival with ETag-pinned readback verification.
+
 ## Architecture at a glance
 
 ```
-┌──────────────────────┐      ┌────────────────────────────────┐
-│ Network-pentest agent│      │ Source-code hunter             │
-│ clearwing.agent.graph│      │ clearwing.sourcehunt.runner    │
-│  (63 tools, ReAct)   │      │                                │
-│                      │      │ preprocess → rank → pool →     │
-│                      │      │   hunter → verify → exploit →  │
-│                      │      │   variant loop → auto-patch →  │
-│                      │      │   report                       │
-└─────────┬────────────┘      └────────┬───────────────────────┘
-          │                             │
-          └───────────┬─────────────────┘
-                      ▼
-┌───────────────────────────────────────────────────────────────┐
-│ N-day pipeline │ Reveng pipeline │ Campaign orchestrator      │
-│ Disclosure workflow + SHA-3 commitments                       │
-├───────────────────────────────────────────────────────────────┤
-│                    Shared substrate                          │
-│  Finding dataclass  │  capabilities probe  │  sandbox layer  │
-│  knowledge graph    │  episodic memory     │  event bus      │
-│  telemetry          │  guardrails + audit  │  CVSS scoring   │
-│  artifact store     │  behavior monitor    │  seccomp        │
-├───────────────────────────────────────────────────────────────┤
-│  Bench: OSS-Fuzz severity ladder  │  Eval: preprocessing A/B │
-└───────────────────────────────────────────────────────────────┘
+┌────────────────────────┐      ┌────────────────────────────────┐
+│ Network-pentest agent  │      │ Source-code hunter             │
+│ clearwing.agent.graph  │      │ clearwing.sourcehunt.runner    │
+│  (~100 tools, ReAct,   │      │                                │
+│   dual-graph, frontier │      │ preprocess → rank → pool →     │
+│   & Retester agent)    │      │   hunter → verify → exploit →  │
+│                        │      │   variant loop → auto-patch →  │
+│                        │      │   report / PR-review gate      │
+└──────────┬─────────────┘      └────────┬───────────────────────┘
+           │                             │
+           └───────────┬─────────────────┘
+                       ▼
+┌────────────────────────────────────────────────────────────────┐
+│ N-day │ Reveng + Ghidra sidecar │ Campaign │ Disclosure + VDP  │
+│ Traffic MITM proxy + Evidence store │ ChatBridge + Web Console │
+├────────────────────────────────────────────────────────────────┤
+│                        Shared substrate                        │
+│  Finding dataclass │ LLMPool + Cache Affinity │ Intercept/AST  │
+│  Dual Graphs + RSI │ PinnedDialer + Egress    │ Sandbox + K8s  │
+│  Offline Taxonomies│ Context Telemetry + OTel │ Migrations/KMS │
+│  Event Bus + SSE   │ Guardrails + Envelopes   │ Seccomp + S3   │
+├────────────────────────────────────────────────────────────────┤
+│  Bench: OSS-Fuzz + Black-Box Web L3 │ Eval: Wilson CI + Judge  │
+└────────────────────────────────────────────────────────────────┘
 ```
 
 Deep dives live in [`docs/`](docs/):
@@ -333,6 +422,7 @@ Deep dives live in [`docs/`](docs/):
 | [`docs/architecture.md`](docs/architecture.md) | Both pipelines, substrate, capability gating, tool layout |
 | [`docs/cli.md`](docs/cli.md) | Every subcommand flag, grouped by workflow |
 | [`docs/api.md`](docs/api.md) | API reference (mkdocstrings autogen) |
+| [`docs/rsi-contract.md`](docs/rsi-contract.md) | 8-point safety contract for Recursive Self-Improvement (Loop C) |
 
 Once the GitHub Pages workflow ships, docs will be hosted at
 <https://lazarus-ai.github.io/clearwing/>.
@@ -342,7 +432,9 @@ Once the GitHub Pages workflow ships, docs will be hosted at
 ```bash
 uv sync --all-extras
 source .venv/bin/activate  # fish: source .venv/bin/activate.fish
+./scripts/verify.sh        # single-command CI parity (ruff, knowledge pack, mypy, pytest)
 pytest -q
+python scripts/build_knowledge_pack.py --check
 ruff check clearwing/ tests/
 ruff format --check clearwing/ tests/
 mypy --follow-imports=silent \

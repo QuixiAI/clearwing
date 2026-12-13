@@ -1,0 +1,35 @@
+{
+  "packs": {
+    "attack": {
+      "attribution": "MITRE ATT&CK is a registered trademark of The MITRE Corporation.",
+      "entry_count": 28,
+      "file": "attack.json",
+      "license": "Apache-2.0",
+      "name": "MITRE ATT&CK Enterprise",
+      "sha256": "36c45b41093fa7a7fc3c07ecc4207a2d3d8947e20a1532060d0ecd0cea6149dc",
+      "upstream_url": "https://attack.mitre.org/",
+      "version": "15.1"
+    },
+    "cwe": {
+      "attribution": "CWE is a trademark of The MITRE Corporation.",
+      "entry_count": 33,
+      "file": "cwe.json",
+      "license": "CWE-Terms-of-Use",
+      "name": "MITRE Common Weakness Enumeration (CWE)",
+      "sha256": "29c194f9937d31f10f9292e1bb288aa62bbcfe3932558209ab862703faec9833",
+      "upstream_url": "https://cwe.mitre.org/",
+      "version": "4.14"
+    },
+    "wstg": {
+      "attribution": "OWASP Web Security Testing Guide (WSTG) \u2014 OWASP Foundation.",
+      "entry_count": 30,
+      "file": "wstg.json",
+      "license": "CC-BY-SA-4.0",
+      "name": "OWASP Web Security Testing Guide",
+      "sha256": "e71009c1fe403e218650c75c11297b8435ec4138b57998be985673909bf6b4ad",
+      "upstream_url": "https://owasp.org/www-project-web-security-testing-guide/",
+      "version": "4.2"
+    }
+  },
+  "schema_version": 1
+}

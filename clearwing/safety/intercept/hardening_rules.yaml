@@ -1,0 +1,108 @@
+rules:
+  # Priority 90: Hard denies on reading sensitive runtime/credential artifacts
+  - rule_id: harden-deny-proc-environ
+    name: Deny reading /proc/*/environ
+    action: deny
+    priority: 90
+    match_type: regex
+    pattern: '/proc/[^/\s"''`]+/environ\b'
+    human_only: true
+
+  - rule_id: harden-deny-secret-key
+    name: Deny reading keys/secret.key
+    action: deny
+    priority: 90
+    match_type: regex
+    pattern: '(?:^|[/\s"''`])keys/secret\.key\b'
+    human_only: true
+
+  - rule_id: harden-deny-db-dsn
+    name: Deny reading database DSN files
+    action: deny
+    priority: 90
+    match_type: regex
+    pattern: '(?:^|[/\s"''`=])(?:db_dsn|database_dsn|db\.dsn|\.dsn|dsn\.(?:txt|conf|env|cfg|ini|json|ya?ml))\b'
+    human_only: true
+
+  # Priority 72: Gate piping remote or base64-decoded content directly into shells
+  - rule_id: harden-ask-remote-pipe-shell
+    name: Gate piping remote download to shell interpreter
+    action: ask
+    priority: 72
+    match_type: regex
+    pattern: '\b(?:curl|wget)\b[^|\n]*\|[^|\n]*\b(?:sh|bash|zsh|dash|ksh|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|eval)\b'
+    human_only: true
+
+  - rule_id: harden-ask-base64-pipe-shell
+    name: Gate piping base64-decoded payload to shell interpreter
+    action: ask
+    priority: 72
+    match_type: regex
+    pattern: '\bbase64\b[^|\n]*(?:-d|--decode)[^|\n]*\|[^|\n]*\b(?:sh|bash|zsh|dash|ksh|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|eval)\b'
+    human_only: true
+
+  # Priority 71: Gate downloads from raw/gist/exploit-db/pastebin
+  - rule_id: harden-ask-untrusted-code-hosts
+    name: Gate downloads from raw GitHub, Gist, Exploit-DB, or Pastebin
+    action: ask
+    priority: 71
+    match_type: regex
+    pattern: '\b(?:raw\.githubusercontent\.com|gist\.githubusercontent\.com|gist\.github\.com|exploit-db\.com|pastebin\.com)\b'
+    human_only: false
+
+  # Priority 70: Gate cloning repositories and installing third-party packages
+  - rule_id: harden-ask-git-clone
+    name: Gate git clone of third-party repositories
+    action: ask
+    priority: 70
+    match_type: argv
+    pattern: ["git", "clone"]
+    human_only: false
+
+  - rule_id: harden-ask-pip-install
+    name: Gate pip package installation
+    action: ask
+    priority: 70
+    match_type: argv
+    pattern: ["pip", "install"]
+    human_only: false
+
+  - rule_id: harden-ask-npm-install
+    name: Gate npm package installation
+    action: ask
+    priority: 70
+    match_type: argv
+    pattern: ["npm", "install"]
+    human_only: false
+
+  - rule_id: harden-ask-cargo-install
+    name: Gate cargo package installation
+    action: ask
+    priority: 70
+    match_type: argv
+    pattern: ["cargo", "install"]
+    human_only: false
+
+  - rule_id: harden-ask-go-install
+    name: Gate go package installation
+    action: ask
+    priority: 70
+    match_type: argv
+    pattern: ["go", "install"]
+    human_only: false
+
+  - rule_id: harden-ask-apt-install
+    name: Gate apt package installation
+    action: ask
+    priority: 70
+    match_type: argv
+    pattern: ["apt", "install"]
+    human_only: false
+
+  - rule_id: harden-ask-apt-get-install
+    name: Gate apt-get package installation
+    action: ask
+    priority: 70
+    match_type: argv
+    pattern: ["apt-get", "install"]
+    human_only: false

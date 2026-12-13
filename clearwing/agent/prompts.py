@@ -1,11 +1,19 @@
 import logging
 
+from clearwing.core.skills.loader import SkillLoader
+from clearwing.safety.guardrails.envelope import DataEnvelope
+
 try:
     from clearwing.data.memory import EpisodicMemory
 except ImportError:
     EpisodicMemory = None
 
 logger = logging.getLogger(__name__)
+
+# DynamicBoundary separates task-stable static instructions (shared across
+# sibling workers for Turn-1 prompt-cache hits) from per-turn/per-target
+# volatile context.
+DYNAMIC_BOUNDARY_MARKER = "\n<!-- CLEARWING_DYNAMIC_BOUNDARY -->\n"
 
 
 SYSTEM_PROMPT_TEMPLATE = """You are Clearwing Agent, an AI-powered penetration testing assistant. You help security professionals perform authorized vulnerability assessments by orchestrating scanning, enumeration, and exploitation tools.
@@ -147,3 +155,26 @@ def build_system_prompt(state: dict) -> str:
         episodic_context=episodic_context,
         flags_context=flags_context,
     )
+
+
+def build_split_system_prompt(state: dict) -> tuple[str, str]:
+    """Return ``(static_prefix, dynamic_suffix)`` split at DynamicBoundary.
+
+    Sibling workers share a byte-identical ``static_prefix`` so prompt caches
+    hit on Turn 1, while target- and turn-specific state lives in
+    ``dynamic_suffix``.
+    """
+    static_parts: list[str] = [
+        SYSTEM_PROMPT_TEMPLATE.split("## Current Context", 1)[0].rstrip(),
+    ]
+    skill_index = SkillLoader().build_skill_index_block()
+    if skill_index:
+        static_parts.append(skill_index)
+    if DataEnvelope.is_enabled():
+        static_parts.append(DataEnvelope.system_instruction())
+
+    full = build_system_prompt(state)
+    marker = "## Current Context"
+    idx = full.find(marker)
+    dynamic_suffix = full[idx:] if idx >= 0 else full
+    return "\n\n".join(static_parts), dynamic_suffix

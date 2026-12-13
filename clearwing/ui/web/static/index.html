@@ -3,312 +3,822 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Clearwing</title>
+<title>Clearwing Operator Console</title>
 <style>
   :root {
-    --bg: #0d1117; --surface: #161b22; --border: #30363d;
-    --text: #c9d1d9; --dim: #8b949e; --accent: #58a6ff;
-    --green: #3fb950; --red: #f85149; --yellow: #d29922; --purple: #bc8cff;
+    --bg: #0b0f14;
+    --surface: #131922;
+    --surface-2: #1a2230;
+    --border: #283344;
+    --text: #dce4ee;
+    --dim: #8b9bb0;
+    --accent: #4ea1ff;
+    --accent-soft: rgba(78, 161, 255, 0.14);
+    --green: #3fb950;
+    --red: #f85149;
+    --yellow: #e3b341;
+    --purple: #bc8cff;
+    --radius: 8px;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', monospace;
-         background: var(--bg); color: var(--text); height: 100vh;
-         display: flex; flex-direction: column; }
-  header { background: var(--surface); border-bottom: 1px solid var(--border);
-           padding: 12px 20px; display: flex; align-items: center; gap: 16px; }
-  header h1 { font-size: 16px; color: var(--accent); font-weight: 600; }
-  header .status { font-size: 12px; color: var(--dim); }
-  header .status.connected { color: var(--green); }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", ui-monospace, SFMono-Regular, Menlo, monospace;
+    background: var(--bg);
+    color: var(--text);
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  #isolation-banner {
+    display: none;
+    background: #3a2600;
+    border-bottom: 1px solid var(--yellow);
+    color: var(--yellow);
+    padding: 8px 18px;
+    font-size: 12px;
+    font-weight: 600;
+    align-items: center;
+    justify-content: space-between;
+  }
+  #isolation-banner.visible { display: flex; }
+  header {
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    padding: 10px 18px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .brand h1 { font-size: 15px; color: var(--accent); letter-spacing: 0.4px; }
+  .pill {
+    font-size: 11px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    color: var(--dim);
+  }
+  .pill.ok { color: var(--green); border-color: rgba(63, 185, 80, 0.4); }
+  .pill.warn { color: var(--yellow); border-color: rgba(227, 179, 65, 0.5); }
+  .pill.err { color: var(--red); border-color: rgba(248, 81, 73, 0.5); }
+  .auth-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .auth-bar input, .auth-bar select {
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 8px;
+    font-size: 12px;
+  }
+  button {
+    background: var(--accent);
+    color: #06101c;
+    border: none;
+    border-radius: 6px;
+    padding: 6px 12px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  button.secondary {
+    background: var(--surface-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+  }
+  button.danger { background: var(--red); color: #fff; }
+  button:hover { opacity: 0.92; }
 
-  #setup { padding: 20px; max-width: 500px; margin: 40px auto; }
-  #setup label { display: block; color: var(--dim); font-size: 12px;
-                 margin-top: 12px; margin-bottom: 4px; }
-  #setup input { width: 100%; padding: 8px 12px; background: var(--surface);
-                 border: 1px solid var(--border); border-radius: 6px;
-                 color: var(--text); font-size: 14px; }
-  #setup button { margin-top: 20px; width: 100%; padding: 10px;
-                  background: var(--accent); color: #fff; border: none;
-                  border-radius: 6px; font-size: 14px; cursor: pointer; }
-  #setup button:hover { opacity: 0.9; }
+  nav.tabs {
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    gap: 4px;
+    padding: 0 14px;
+    overflow-x: auto;
+  }
+  nav.tabs button.tab {
+    background: transparent;
+    color: var(--dim);
+    border: none;
+    border-bottom: 2px solid transparent;
+    border-radius: 0;
+    padding: 10px 12px;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  nav.tabs button.tab.active {
+    color: var(--accent);
+    border-bottom-color: var(--accent);
+  }
 
-  #chat { flex: 1; display: none; flex-direction: column; overflow: hidden; }
-  #messages { flex: 1; overflow-y: auto; padding: 16px 20px; }
-  .msg { margin-bottom: 12px; padding: 10px 14px; border-radius: 8px;
-         max-width: 85%; white-space: pre-wrap; word-wrap: break-word;
-         font-size: 13px; line-height: 1.5; }
-  .msg.user { background: #1f3a5f; margin-left: auto; }
-  .msg.agent { background: var(--surface); border: 1px solid var(--border); }
-  .msg.tool { background: #1a1e24; border-left: 3px solid var(--accent);
-              font-size: 12px; color: var(--dim); }
-  .msg.error { background: #2d1215; border: 1px solid var(--red); color: var(--red); }
-  .msg.flag { background: #2a1a2e; border: 1px solid var(--purple);
-              color: var(--purple); font-weight: bold; }
-  .msg.approval { background: #2a2000; border: 1px solid var(--yellow); }
-  .msg.approval button { margin: 8px 8px 0 0; padding: 4px 16px;
-                         border-radius: 4px; border: 1px solid; cursor: pointer;
-                         font-size: 12px; background: transparent; }
-  .msg.approval .approve { color: var(--green); border-color: var(--green); }
-  .msg.approval .deny { color: var(--red); border-color: var(--red); }
-  .msg .label { font-size: 11px; color: var(--dim); margin-bottom: 4px; }
+  main {
+    flex: 1;
+    overflow: hidden;
+    display: flex;
+    position: relative;
+  }
+  .panel {
+    display: none;
+    flex: 1;
+    padding: 18px;
+    overflow-y: auto;
+    gap: 16px;
+    flex-direction: column;
+  }
+  .panel.active { display: flex; }
 
-  #input-bar { border-top: 1px solid var(--border); padding: 12px 20px;
-               display: flex; gap: 10px; background: var(--surface); }
-  #input-bar input { flex: 1; padding: 10px 14px; background: var(--bg);
-                     border: 1px solid var(--border); border-radius: 6px;
-                     color: var(--text); font-size: 14px; }
-  #input-bar button { padding: 10px 20px; background: var(--accent); color: #fff;
-                      border: none; border-radius: 6px; cursor: pointer; }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 12px;
+  }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px;
+  }
+  .card h2 { font-size: 13px; color: var(--accent); margin-bottom: 8px; }
+  .card h3 { font-size: 12px; color: var(--dim); margin-bottom: 6px; }
+  .metric-val { font-size: 22px; font-weight: 700; color: var(--text); }
+  .muted { color: var(--dim); font-size: 12px; }
 
-  footer { background: var(--surface); border-top: 1px solid var(--border);
-           padding: 6px 20px; font-size: 11px; color: var(--dim);
-           display: flex; gap: 20px; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .field {
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 10px;
+    font-size: 13px;
+    font-family: inherit;
+  }
+  .field.grow { flex: 1; min-width: 180px; }
+  textarea.field { width: 100%; min-height: 70px; resize: vertical; }
 
-  #ops-panel { display: none; background: var(--surface);
-               border-bottom: 1px solid var(--border); padding: 8px 20px;
-               font-size: 12px; color: var(--dim); }
-  #ops-panel.active { display: block; }
-  #ops-panel .op-line { margin: 2px 0; font-family: monospace; }
-  #ops-panel .op-label { color: var(--accent); font-weight: 600; }
-  .msg.validation { background: #1a1e24; border-left: 3px solid var(--purple);
-                    font-size: 12px; }
-  .msg.progress { background: #1a1e24; border-left: 3px solid var(--green);
-                  font-size: 12px; color: var(--dim); }
+  .chat-layout {
+    display: flex;
+    flex: 1;
+    gap: 14px;
+    min-height: 0;
+  }
+  .chat-main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
+  }
+  .chat-feed {
+    flex: 1;
+    overflow-y: auto;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .msg {
+    padding: 10px 12px;
+    border-radius: 6px;
+    font-size: 12px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+  }
+  .msg.user { border-color: var(--accent); background: var(--accent-soft); }
+  .msg.event { border-left: 3px solid var(--green); }
+  .msg.error { border-color: var(--red); color: var(--red); }
+  .mention-chip {
+    display: inline-block;
+    background: var(--accent-soft);
+    color: var(--accent);
+    border: 1px solid rgba(78, 161, 255, 0.4);
+    border-radius: 4px;
+    padding: 1px 6px;
+    font-size: 11px;
+    margin-right: 4px;
+  }
+  .chat-compose {
+    border-top: 1px solid var(--border);
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  #btw-drawer {
+    width: 320px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    display: none;
+    flex-direction: column;
+    padding: 12px;
+    gap: 10px;
+  }
+  #btw-drawer.open { display: flex; }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+  }
+  th, td {
+    text-align: left;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+  }
+  th { color: var(--dim); font-weight: 600; }
+  pre.code {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 10px;
+    font-size: 11px;
+    overflow-x: auto;
+    color: var(--text);
+  }
+  footer {
+    background: var(--surface);
+    border-top: 1px solid var(--border);
+    padding: 6px 18px;
+    font-size: 11px;
+    color: var(--dim);
+    display: flex;
+    justify-content: space-between;
+  }
 </style>
 </head>
 <body>
 
+<div id="isolation-banner" role="alert">
+  <span id="isolation-banner-text">DEGRADED ISOLATION POSTURE: Executor isolation self-test reported degraded mode.</span>
+  <span class="pill warn">DEGRADED</span>
+</div>
+
 <header>
-  <h1>Clearwing</h1>
-  <span id="conn-status" class="status">Disconnected</span>
-  <span id="session-info" class="status"></span>
+  <div class="brand">
+    <h1>Clearwing</h1>
+    <span id="health-pill" class="pill">Checking...</span>
+    <span id="sse-pill" class="pill">SSE Idle</span>
+  </div>
+  <div class="auth-bar">
+    <select id="auth-mode" aria-label="Auth Mode">
+      <option value="api-key">X-API-Key</option>
+      <option value="bearer">JWT Bearer</option>
+    </select>
+    <input id="auth-secret" type="password" placeholder="API key or JWT">
+    <button class="secondary" onclick="applyAuth()">Set Auth</button>
+    <button class="secondary" onclick="refreshAll()">Refresh</button>
+  </div>
 </header>
 
-<div id="setup">
-  <h2 style="color:var(--text);margin-bottom:8px;">Start Session</h2>
-  <label>Target (IP / hostname / CIDR)</label>
-  <input id="target" placeholder="e.g. 192.168.1.0/24">
-  <label>Model</label>
-  <input id="model" placeholder="e.g. claude-sonnet-4-6">
-  <label>Base URL</label>
-  <input id="base-url" placeholder="https://api.minimax.io/v1">
-  <label>API Key</label>
-  <input id="api-key" type="password" placeholder="sk-...">
-  <button onclick="startSession()">Connect</button>
-</div>
+<nav class="tabs" role="tablist">
+  <button class="tab active" data-tab="dashboard" onclick="switchTab('dashboard')">Dashboard</button>
+  <button class="tab" data-tab="chat" onclick="switchTab('chat')">Chat &amp; Mentions</button>
+  <button class="tab" data-tab="tasks" onclick="switchTab('tasks')">Tasks &amp; Steering</button>
+  <button class="tab" data-tab="assets" onclick="switchTab('assets')">Assets &amp; DSL</button>
+  <button class="tab" data-tab="findings" onclick="switchTab('findings')">Findings &amp; Retests</button>
+  <button class="tab" data-tab="traffic" onclick="switchTab('traffic')">Traffic &amp; Replay</button>
+  <button class="tab" data-tab="browser" onclick="switchTab('browser')">Shared Browser</button>
+  <button class="tab" data-tab="system" onclick="switchTab('system')">System &amp; Auth</button>
+</nav>
 
-<div id="ops-panel"></div>
+<main>
+  <!-- 1. Dashboard -->
+  <section id="tab-dashboard" class="panel active">
+    <div class="grid">
+      <div class="card"><h3>Service Health</h3><div id="m-health" class="metric-val">--</div></div>
+      <div class="card"><h3>Isolation Posture</h3><div id="m-isolation" class="metric-val">--</div></div>
+      <div class="card"><h3>Total Cost (USD)</h3><div id="m-cost" class="metric-val">$0.00</div></div>
+      <div class="card"><h3>Tool Calls</h3><div id="m-tools" class="metric-val">0</div></div>
+    </div>
+    <div class="card">
+      <h2>Recent Sessions</h2>
+      <table>
+        <thead><tr><th>Session</th><th>Target</th><th>Model</th><th>Status</th><th>Cost</th></tr></thead>
+        <tbody id="sessions-tbody"><tr><td colspan="5" class="muted">Authenticate and click Refresh.</td></tr></tbody>
+      </table>
+    </div>
+  </section>
 
-<div id="chat">
-  <div id="messages"></div>
-  <div id="input-bar">
-    <input id="msg-input" placeholder="Type a message..." autofocus
-           onkeydown="if(event.key==='Enter')sendMessage()">
-    <button onclick="sendMessage()">Send</button>
-  </div>
-</div>
+  <!-- 2. Chat + @[kind#id] Mentions + /btw Drawer -->
+  <section id="tab-chat" class="panel">
+    <div class="row">
+      <input id="sse-session-id" class="field" placeholder="Session ID (e.g. demo-1)" value="default">
+      <button onclick="connectSSE()">Connect Fetch SSE</button>
+      <button class="secondary" onclick="disconnectSSE()">Disconnect SSE</button>
+      <button class="secondary" onclick="toggleBtwDrawer()">Toggle /btw Drawer</button>
+      <span id="sse-cursor" class="muted">Last-Event-ID: 0</span>
+    </div>
+    <div class="chat-layout">
+      <div class="chat-main">
+        <div id="chat-feed" class="chat-feed">
+          <div class="msg">Ready. Use structured mentions like @[finding#12], @[asset#5], @[endpoint#9], or @[session#abc].</div>
+        </div>
+        <div class="chat-compose">
+          <div id="mention-preview" class="muted">Parsed mentions: none</div>
+          <div class="row">
+            <input id="chat-input" class="field grow" placeholder="Message or @[finding#12] reference..." oninput="previewMentions()">
+            <button onclick="validateAndSendChat()">Validate Mentions</button>
+          </div>
+        </div>
+      </div>
+      <aside id="btw-drawer">
+        <h2>/btw Side-Question Drawer</h2>
+        <p class="muted">Ask an out-of-band question without interrupting the active operator loop.</p>
+        <textarea id="btw-input" class="field" placeholder="e.g. Explain @[finding#12] root cause"></textarea>
+        <button onclick="sendBtw()">Send /btw</button>
+        <div id="btw-log" class="muted"></div>
+      </aside>
+    </div>
+  </section>
+
+  <!-- 3. Tasks & Live Steering -->
+  <section id="tab-tasks" class="panel">
+    <div class="card">
+      <h2>Launch Autonomous Operator</h2>
+      <div class="row" style="margin-bottom:8px;">
+        <input id="op-target" class="field grow" placeholder="Target (e.g. 10.0.0.1)">
+        <input id="op-model" class="field" value="claude-sonnet-4-6" placeholder="Model">
+      </div>
+      <div class="row">
+        <input id="op-goal" class="field grow" placeholder="Goal (e.g. Enumerate HTTP services)">
+        <button onclick="startOperator()">Start Operator</button>
+      </div>
+      <pre id="op-output" class="code" style="margin-top:10px;">No active operator task.</pre>
+    </div>
+  </section>
+
+  <!-- 4. Assets & Asset DSL Search -->
+  <section id="tab-assets" class="panel">
+    <div class="card">
+      <h2>Asset DSL Search</h2>
+      <div class="row">
+        <input id="asset-dsl-query" class="field grow" placeholder="e.g. type:subdomain status:active value:*.example.com">
+        <input id="asset-dsl-scope" class="field" placeholder="Optional scope">
+        <button onclick="runAssetSearch()">Search Assets</button>
+      </div>
+      <pre id="asset-dsl-sql" class="code" style="margin-top:10px;">Compiled WHERE clause will appear here.</pre>
+    </div>
+    <div class="card">
+      <h2>Matching Assets</h2>
+      <table>
+        <thead><tr><th>ID</th><th>Scope</th><th>Type</th><th>Value</th><th>Status</th></tr></thead>
+        <tbody id="assets-tbody"><tr><td colspan="5" class="muted">Run a query to list assets.</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 5. Findings & Retests -->
+  <section id="tab-findings" class="panel">
+    <div class="card">
+      <h2>Disclosure &amp; Retest Queue</h2>
+      <button class="secondary" onclick="loadDisclosureQueue()" style="margin-bottom:10px;">Reload Queue</button>
+      <pre id="findings-output" class="code">No findings loaded.</pre>
+    </div>
+  </section>
+
+  <!-- 6. Traffic & Replay -->
+  <section id="tab-traffic" class="panel">
+    <div class="card">
+      <h2>Ingest External HTTP Traffic Batch</h2>
+      <textarea id="traffic-json" class="field">{"exchanges":[{"method":"GET","url":"https://target.example/api/v1/health","response_status":200}]}</textarea>
+      <div class="row" style="margin-top:8px;">
+        <button onclick="ingestTraffic()">POST /api/traffic/ingest</button>
+        <span id="traffic-status" class="muted"></span>
+      </div>
+    </div>
+  </section>
+
+  <!-- 7. Shared Browser Takeover -->
+  <section id="tab-browser" class="panel">
+    <div class="card">
+      <h2>Shared Browser Takeover</h2>
+      <p class="muted">Coordinate interactive authentication, MFA, or CAPTCHA completion in the isolated shared browser session without exposing credentials to the agent prompt.</p>
+      <div class="row" style="margin-top:10px;">
+        <span class="pill">Status: Standby</span>
+        <span class="muted">Connect an active session to request browser handoff.</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- 8. System & Auth -->
+  <section id="tab-system" class="panel">
+    <div class="grid">
+      <div class="card">
+        <h2>First-Boot Setup</h2>
+        <div class="row" style="flex-direction:column;align-items:stretch;">
+          <input id="setup-token" class="field" placeholder="One-time setup token">
+          <input id="setup-user" class="field" value="admin" placeholder="Username">
+          <input id="setup-pass" class="field" type="password" placeholder="Password (12-72 bytes)">
+          <button onclick="completeSetup()">Complete Setup</button>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Session Login (HS256 JWT)</h2>
+        <div class="row" style="flex-direction:column;align-items:stretch;">
+          <input id="login-user" class="field" value="admin" placeholder="Username">
+          <input id="login-pass" class="field" type="password" placeholder="Password">
+          <button onclick="loginJwt()">Login &amp; Issue JWT</button>
+        </div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>System &amp; Isolation Posture</h2>
+      <pre id="system-status-json" class="code">Loading...</pre>
+    </div>
+  </section>
+</main>
 
 <footer>
-  <span id="cost">Cost: $0.00</span>
-  <span id="tokens">Tokens: 0</span>
+  <span>Clearwing Operator Console &middot; Zero-CDN &middot; CSP Enforced</span>
+  <span id="footer-status">Ready</span>
 </footer>
 
 <script>
-const THINK_RE = /<think>[\s\S]*?<\/think>\s*/g;
-let ws = null;
-const opsState = {};
-
-function updateOpsPanel() {
-  const panel = document.getElementById('ops-panel');
-  const lines = [];
-  if (opsState.campaign) {
-    const c = opsState.campaign;
-    lines.push(`Campaign "${c.campaign_name || '?'}" \u2500 ${c.projects_completed||0}/${c.projects_total||0} projects \u2500 $${(c.cost_usd||0).toFixed(2)} \u2500 ${c.findings_total||0} findings (${c.verified_total||0} verified) [${c.status||'?'}]`);
-  }
-  if (opsState.sourcehunt) {
-    const s = opsState.sourcehunt;
-    lines.push(`Sourcehunt [${s.stage||'?'}:${s.status||'?'}] \u2500 ${s.findings_so_far||0} findings \u2500 $${(s.cost_usd||0).toFixed(2)}` + (s.detail ? ` \u2500 ${s.detail}` : ''));
-  }
-  if (opsState.hunt) {
-    const h = opsState.hunt;
-    lines.push(`Hunt tier-${h.tier||'?'} band-${h.band||'?'} \u2500 ${h.files_completed||0}/${h.files_total||0} files \u2500 ${h.findings_this_tier||0} findings \u2500 $${(h.budget_remaining||0).toFixed(2)} remaining`);
-  }
-  if (opsState.benchmark) {
-    const b = opsState.benchmark;
-    const dist = b.tier_distribution || {};
-    const distStr = Object.entries(dist).filter(([,v])=>v).map(([k,v])=>`T${k}:${v}`).join(' ');
-    lines.push(`Benchmark "${b.mode||'?'}" \u2500 ${b.targets_completed||0}/${b.targets_total||0} targets \u2500 $${(b.cost_usd||0).toFixed(2)}` + (distStr ? ` \u2500 ${distStr}` : ''));
-  }
-  if (opsState.eval) {
-    const e = opsState.eval;
-    lines.push(`Eval "${e.config_name||'?'}" \u2500 run ${(e.run_index||0)+1}/${e.runs_total||0} \u2500 config ${(e.configs_completed||0)+1}/${e.configs_total||0} \u2500 [${e.status||'?'}] \u2500 $${(e.cost_usd||0).toFixed(2)}`);
-  }
-  if (lines.length) {
-    panel.textContent = '';
-    lines.forEach(line => {
-      const div = document.createElement('div');
-      div.className = 'op-line';
-      div.textContent = line;
-      panel.appendChild(div);
-    });
-    panel.classList.add('active');
-  } else {
-    panel.classList.remove('active');
-  }
-}
-
-function addMessage(text, cls) {
-  const el = document.createElement('div');
-  el.className = 'msg ' + cls;
-  el.textContent = text;
-  document.getElementById('messages').appendChild(el);
-  el.scrollIntoView({behavior: 'smooth'});
-  return el;
-}
-
-function addApproval(prompt) {
-  const el = document.createElement('div');
-  el.className = 'msg approval';
-  const label = document.createElement('div');
-  label.className = 'label';
-  label.textContent = 'APPROVAL NEEDED';
-  el.appendChild(label);
-  const text = document.createElement('span');
-  text.textContent = prompt;
-  el.appendChild(text);
-  el.appendChild(document.createElement('br'));
-  const btnApprove = document.createElement('button');
-  btnApprove.className = 'approve';
-  btnApprove.textContent = 'Approve';
-  btnApprove.onclick = () => approve(true, btnApprove);
-  el.appendChild(btnApprove);
-  const btnDeny = document.createElement('button');
-  btnDeny.className = 'deny';
-  btnDeny.textContent = 'Deny';
-  btnDeny.onclick = () => approve(false, btnDeny);
-  el.appendChild(btnDeny);
-  document.getElementById('messages').appendChild(el);
-  el.scrollIntoView({behavior: 'smooth'});
-  return el;
-}
-
-function startSession() {
-  const target = document.getElementById('target').value;
-  const model = document.getElementById('model').value;
-  const baseUrl = document.getElementById('base-url').value;
-  const apiKey = document.getElementById('api-key').value;
-
-  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  ws = new WebSocket(`${proto}://${location.host}/ws/agent`);
-
-  ws.onopen = () => {
-    document.getElementById('conn-status').textContent = 'Connected';
-    document.getElementById('conn-status').className = 'status connected';
-    document.getElementById('setup').style.display = 'none';
-    document.getElementById('chat').style.display = 'flex';
-
-    ws.send(JSON.stringify({
-      type: 'start', target, model,
-      base_url: baseUrl || undefined,
-      api_key: apiKey || undefined,
-    }));
+  const state = {
+    authMode: "api-key",
+    authToken: "",
+    sseAbort: null,
+    lastEventId: 0
   };
 
-  ws.onclose = () => {
-    document.getElementById('conn-status').textContent = 'Disconnected';
-    document.getElementById('conn-status').className = 'status';
-    addMessage('Connection closed.', 'error');
-  };
-
-  ws.onmessage = (event) => {
-    const msg = JSON.parse(event.data);
-    const data = msg.data || {};
-    switch (msg.type) {
-      case 'started':
-        document.getElementById('session-info').textContent =
-          `Session: ${msg.session_id} | Model: ${msg.model}`;
-        addMessage(`Session started. Target: ${msg.target || '(none)'}`, 'tool');
-        break;
-      case 'agent_message': {
-        let content = typeof data === 'string' ? data :
-                      (data.content || data.text || JSON.stringify(data));
-        content = content.replace(THINK_RE, '');
-        if (content.trim()) addMessage(content.trim(), 'agent');
-        break;
+  function authHeaders(extra) {
+    const headers = Object.assign({}, extra || {});
+    if (state.authToken) {
+      if (state.authMode === "api-key") {
+        headers["X-API-Key"] = state.authToken;
+      } else {
+        headers["Authorization"] = "Bearer " + state.authToken;
       }
-      case 'tool_start':
-        addMessage(`>>> ${data.tool || data.name || 'tool'} ${JSON.stringify(data.args || {}).slice(0, 100)}`, 'tool');
-        break;
-      case 'tool_result':
-        addMessage(`<<< ${data.tool || data.name || 'tool'} (${data.content_length || '?'} bytes)`, 'tool');
-        break;
-      case 'flag_found':
-        addMessage(`FLAG: ${data.flag || JSON.stringify(data)}`, 'flag');
-        break;
-      case 'cost_update':
-        document.getElementById('cost').textContent = `Cost: $${(data.cost_usd || 0).toFixed(4)}`;
-        document.getElementById('tokens').textContent = `Tokens: ${data.tokens || 0}`;
-        break;
-      case 'approval_needed': {
-        const prompt = data.prompt || JSON.stringify(data);
-        addApproval(prompt);
-        break;
-      }
-      case 'error':
-        addMessage(`Error: ${data.message || JSON.stringify(data)}`, 'error');
-        break;
-      case 'complete':
-        addMessage('Agent completed.', 'tool');
-        break;
-      case 'campaign_progress':
-        opsState.campaign = data;
-        updateOpsPanel();
-        break;
-      case 'sourcehunt_stage':
-        opsState.sourcehunt = data;
-        updateOpsPanel();
-        break;
-      case 'hunt_progress':
-        opsState.hunt = data;
-        updateOpsPanel();
-        break;
-      case 'validation_result': {
-        const axes = data.axes || {};
-        const axStr = Object.entries(axes).map(([k,v])=>`${k}:${v?'pass':'fail'}`).join(' ');
-        const outcome = data.advance ? 'advanced' : 'rejected';
-        addMessage(`[VALIDATOR] ${data.finding_id||'?'}: ${axStr} \u2192 ${outcome} (severity=${data.severity||'n/a'})`, 'validation');
-        break;
-      }
-      case 'disclosure_update':
-        addMessage(`[DISCLOSURE] ${data.finding_id||'?'}: ${data.action||'update'}` + (data.detail ? ` \u2014 ${data.detail}` : ''), 'progress');
-        break;
-      case 'benchmark_progress':
-        opsState.benchmark = data;
-        updateOpsPanel();
-        break;
-      case 'eval_progress':
-        opsState.eval = data;
-        updateOpsPanel();
-        break;
     }
-  };
-}
+    return headers;
+  }
 
-function sendMessage() {
-  const input = document.getElementById('msg-input');
-  const text = input.value.trim();
-  if (!text || !ws) return;
-  addMessage(text, 'user');
-  ws.send(JSON.stringify({type: 'message', content: text}));
-  input.value = '';
-}
+  async function apiFetch(path, options) {
+    const opts = Object.assign({ redirect: "error" }, options || {});
+    opts.headers = authHeaders(opts.headers);
+    const resp = await fetch(path, opts);
+    if (!resp.ok) {
+      let detail = "HTTP " + resp.status;
+      try {
+        const errBody = await resp.json();
+        if (errBody && errBody.detail) detail = errBody.detail;
+      } catch (_) {}
+      throw new Error(detail);
+    }
+    return resp;
+  }
 
-function approve(approved, btn) {
-  if (!ws) return;
-  ws.send(JSON.stringify({type: 'approve', approved}));
-  const parent = btn.parentElement;
-  parent.querySelectorAll('button').forEach(b => b.disabled = true);
-  addMessage(approved ? 'Approved.' : 'Denied.', 'tool');
-}
+  function setFooter(msg) {
+    document.getElementById("footer-status").textContent = msg;
+  }
+
+  function applyAuth() {
+    state.authMode = document.getElementById("auth-mode").value;
+    state.authToken = document.getElementById("auth-secret").value.trim();
+    setFooter("Auth configured (" + state.authMode + ")");
+    refreshAll();
+  }
+
+  function switchTab(name) {
+    document.querySelectorAll("nav.tabs button.tab").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.tab === name);
+    });
+    document.querySelectorAll("main section.panel").forEach((sec) => {
+      sec.classList.toggle("active", sec.id === "tab-" + name);
+    });
+  }
+
+  function appendChat(text, cls) {
+    const feed = document.getElementById("chat-feed");
+    const el = document.createElement("div");
+    el.className = "msg " + (cls || "");
+    el.textContent = text;
+    feed.appendChild(el);
+    feed.scrollTop = feed.scrollHeight;
+  }
+
+  async function loadHealth() {
+    try {
+      const resp = await fetch("/api/health", { redirect: "error" });
+      const data = await resp.json();
+      const pill = document.getElementById("health-pill");
+      pill.textContent = "API " + data.status.toUpperCase();
+      pill.className = "pill ok";
+      document.getElementById("m-health").textContent = data.status;
+      document.getElementById("m-isolation").textContent = data.isolation_status;
+      document.getElementById("system-status-json").textContent = JSON.stringify(data, null, 2);
+
+      const banner = document.getElementById("isolation-banner");
+      if (data.isolation_status === "degraded") {
+        banner.classList.add("visible");
+      } else {
+        banner.classList.remove("visible");
+      }
+    } catch (err) {
+      const pill = document.getElementById("health-pill");
+      pill.textContent = "API ERROR";
+      pill.className = "pill err";
+    }
+  }
+
+  async function refreshAll() {
+    await loadHealth();
+    if (!state.authToken) return;
+    try {
+      const [sessResp, metResp] = await Promise.all([
+        apiFetch("/api/sessions"),
+        apiFetch("/api/metrics")
+      ]);
+      const sessions = await sessResp.json();
+      const metrics = await metResp.json();
+      document.getElementById("m-cost").textContent = "$" + Number(metrics.total_cost_usd || 0).toFixed(4);
+      document.getElementById("m-tools").textContent = String(metrics.tool_calls || 0);
+
+      const tbody = document.getElementById("sessions-tbody");
+      tbody.innerHTML = "";
+      if (!sessions.length) {
+        const tr = document.createElement("tr");
+        tr.innerHTML = '<td colspan="5" class="muted">No sessions recorded.</td>';
+        tbody.appendChild(tr);
+      } else {
+        for (const s of sessions) {
+          const tr = document.createElement("tr");
+          [s.session_id, s.target, s.model, s.status, "$" + Number(s.cost_usd || 0).toFixed(4)].forEach((val) => {
+            const td = document.createElement("td");
+            td.textContent = String(val ?? "");
+            tr.appendChild(td);
+          });
+          tbody.appendChild(tr);
+        }
+      }
+    } catch (err) {
+      setFooter("Refresh error: " + err.message);
+    }
+  }
+
+  // Fetch-based SSE with header-only auth (never query strings) and redirect: "error"
+  async function connectSSE() {
+    disconnectSSE();
+    const sessionId = document.getElementById("sse-session-id").value.trim() || "default";
+    const ctrl = new AbortController();
+    state.sseAbort = ctrl;
+    const pill = document.getElementById("sse-pill");
+    pill.textContent = "SSE Connecting...";
+    pill.className = "pill warn";
+
+    try {
+      const resp = await fetch("/api/sessions/" + encodeURIComponent(sessionId) + "/events", {
+        method: "GET",
+        headers: authHeaders({
+          "Accept": "text/event-stream",
+          "Last-Event-ID": String(state.lastEventId)
+        }),
+        redirect: "error",
+        signal: ctrl.signal
+      });
+      if (!resp.ok || !resp.body) {
+        throw new Error("SSE HTTP " + resp.status);
+      }
+      pill.textContent = "SSE Live";
+      pill.className = "pill ok";
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      while (true) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        buffer += decoder.decode(chunk.value, { stream: true });
+        const frames = buffer.split("\n\n");
+        buffer = frames.pop() || "";
+        for (const frame of frames) {
+          handleSseFrame(frame);
+        }
+      }
+    } catch (err) {
+      if (err.name !== "AbortError") {
+        appendChat("SSE disconnected: " + err.message, "error");
+        pill.textContent = "SSE Error";
+        pill.className = "pill err";
+      }
+    }
+  }
+
+  function disconnectSSE() {
+    if (state.sseAbort) {
+      state.sseAbort.abort();
+      state.sseAbort = null;
+    }
+    const pill = document.getElementById("sse-pill");
+    pill.textContent = "SSE Idle";
+    pill.className = "pill";
+  }
+
+  function handleSseFrame(frame) {
+    let eventId = null;
+    let eventKind = "message";
+    const dataLines = [];
+    for (const line of frame.split("\n")) {
+      if (line.startsWith("id:")) eventId = Number(line.slice(3).trim());
+      else if (line.startsWith("event:")) eventKind = line.slice(6).trim();
+      else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+    }
+    if (!dataLines.length) return;
+    if (Number.isFinite(eventId) && eventId > state.lastEventId) {
+      state.lastEventId = eventId;
+      document.getElementById("sse-cursor").textContent = "Last-Event-ID: " + state.lastEventId;
+    }
+    appendChat("[" + eventKind + " #" + (eventId ?? "?") + "] " + dataLines.join("\n"), "event");
+  }
+
+  function previewMentions() {
+    const text = document.getElementById("chat-input").value;
+    const matches = Array.from(text.matchAll(/@\[([a-zA-Z0-9_-]+)#([a-zA-Z0-9_.:/-]+)\]/g));
+    const el = document.getElementById("mention-preview");
+    el.innerHTML = "";
+    if (!matches.length) {
+      el.textContent = "Parsed mentions: none";
+      return;
+    }
+    matches.forEach((m) => {
+      const span = document.createElement("span");
+      span.className = "mention-chip";
+      span.textContent = m[1] + "#" + m[2];
+      el.appendChild(span);
+    });
+  }
+
+  async function validateAndSendChat() {
+    const text = document.getElementById("chat-input").value.trim();
+    if (!text) return;
+    try {
+      const resp = await apiFetch("/api/mentions/validate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text })
+      });
+      const data = await resp.json();
+      appendChat("You: " + text + " (" + data.count + " validated mentions)", "user");
+      document.getElementById("chat-input").value = "";
+      previewMentions();
+    } catch (err) {
+      appendChat("Mention validation error: " + err.message, "error");
+    }
+  }
+
+  function toggleBtwDrawer() {
+    document.getElementById("btw-drawer").classList.toggle("open");
+  }
+
+  async function sendBtw() {
+    const sessionId = document.getElementById("sse-session-id").value.trim() || "default";
+    const question = document.getElementById("btw-input").value.trim();
+    if (!question) return;
+    try {
+      const resp = await apiFetch("/api/sessions/" + encodeURIComponent(sessionId) + "/btw", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ question })
+      });
+      const data = await resp.json();
+      document.getElementById("btw-log").textContent = "Queued /btw event #" + data.event_id;
+      document.getElementById("btw-input").value = "";
+    } catch (err) {
+      document.getElementById("btw-log").textContent = "Error: " + err.message;
+    }
+  }
+
+  async function startOperator() {
+    const target = document.getElementById("op-target").value.trim();
+    const goal = document.getElementById("op-goal").value.trim();
+    const model = document.getElementById("op-model").value.trim();
+    try {
+      const resp = await apiFetch("/api/operate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target, goals: goal ? [goal] : [], model })
+      });
+      const data = await resp.json();
+      document.getElementById("op-output").textContent = JSON.stringify(data, null, 2);
+    } catch (err) {
+      document.getElementById("op-output").textContent = "Error: " + err.message;
+    }
+  }
+
+  async function runAssetSearch() {
+    const query = document.getElementById("asset-dsl-query").value;
+    const scope = document.getElementById("asset-dsl-scope").value.trim() || null;
+    try {
+      const resp = await apiFetch("/api/assets/search", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ query, scope })
+      });
+      const data = await resp.json();
+      document.getElementById("asset-dsl-sql").textContent =
+        "WHERE " + data.where_sql + "\nPARAMS: " + JSON.stringify(data.params);
+      const tbody = document.getElementById("assets-tbody");
+      tbody.innerHTML = "";
+      if (!data.results.length) {
+        tbody.innerHTML = '<tr><td colspan="5" class="muted">No matching assets.</td></tr>';
+        return;
+      }
+      for (const a of data.results) {
+        const tr = document.createElement("tr");
+        [a.id, a.scope, a.asset_type, a.value, a.status].forEach((val) => {
+          const td = document.createElement("td");
+          td.textContent = String(val ?? "");
+          tr.appendChild(td);
+        });
+        tbody.appendChild(tr);
+      }
+    } catch (err) {
+      document.getElementById("asset-dsl-sql").textContent = "DSL Error: " + err.message;
+    }
+  }
+
+  async function loadDisclosureQueue() {
+    try {
+      const resp = await apiFetch("/api/disclosure/queue");
+      const data = await resp.json();
+      document.getElementById("findings-output").textContent = JSON.stringify(data, null, 2);
+    } catch (err) {
+      document.getElementById("findings-output").textContent = "Error: " + err.message;
+    }
+  }
+
+  async function ingestTraffic() {
+    const raw = document.getElementById("traffic-json").value;
+    try {
+      const parsed = JSON.parse(raw);
+      const resp = await apiFetch("/api/traffic/ingest", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(parsed)
+      });
+      const data = await resp.json();
+      document.getElementById("traffic-status").textContent = "Ingested " + data.ingested + " exchange(s)";
+    } catch (err) {
+      document.getElementById("traffic-status").textContent = "Error: " + err.message;
+    }
+  }
+
+  async function completeSetup() {
+    const setup_token = document.getElementById("setup-token").value.trim();
+    const username = document.getElementById("setup-user").value.trim();
+    const password = document.getElementById("setup-pass").value;
+    try {
+      const resp = await fetch("/api/auth/setup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        redirect: "error",
+        body: JSON.stringify({ setup_token, username, password })
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.detail || ("HTTP " + resp.status));
+      state.authMode = "bearer";
+      state.authToken = data.access_token;
+      document.getElementById("auth-mode").value = "bearer";
+      document.getElementById("auth-secret").value = data.access_token;
+      setFooter("Setup complete; JWT issued");
+      refreshAll();
+    } catch (err) {
+      setFooter("Setup error: " + err.message);
+    }
+  }
+
+  async function loginJwt() {
+    const username = document.getElementById("login-user").value.trim();
+    const password = document.getElementById("login-pass").value;
+    try {
+      const resp = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        redirect: "error",
+        body: JSON.stringify({ username, password })
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.detail || ("HTTP " + resp.status));
+      state.authMode = "bearer";
+      state.authToken = data.access_token;
+      document.getElementById("auth-mode").value = "bearer";
+      document.getElementById("auth-secret").value = data.access_token;
+      setFooter("Authenticated with HS256 JWT");
+      refreshAll();
+    } catch (err) {
+      setFooter("Login error: " + err.message);
+    }
+  }
+
+  loadHealth();
 </script>
 </body>
 </html>

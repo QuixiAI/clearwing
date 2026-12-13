@@ -1,17 +1,28 @@
+from __future__ import annotations
+
 import json
+from collections.abc import Mapping, Sequence
 from html import escape as html_escape
 from pathlib import Path
 from typing import Any
 
 from jinja2 import Environment, FileSystemLoader
 
+from .quality import (
+    ProofQuality,
+    export_findings_csv,
+    render_quality_bullets,
+)
+from .quality import (
+    render_coverage_gaps as _render_coverage_gaps,
+)
 from .safety import markdown_inline, markdown_table_cell, redact_text, redact_tree
 
 
 class ReportGenerator:
     """Report generation module supporting multiple formats."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.templates = {
             "text": self._generate_text,
             "json": self._generate_json,
@@ -48,7 +59,24 @@ class ReportGenerator:
         generator = self.templates.get(format, self._generate_text)
         return redact_text(generator(scan_result))
 
-    def save(self, scan_result: Any, filepath: str, format: str = None) -> None:
+    def generate_csv(self, findings: Sequence[Mapping[str, Any]]) -> str:
+        """Generate a formula-safe, UTF-8 BOM CSV export of findings."""
+        return export_findings_csv(findings)
+
+    def render_proof_quality(self, quality: ProofQuality) -> str:
+        """Render structured proof-quality honesty bullets for a finding."""
+        return render_quality_bullets(quality)
+
+    def render_coverage_gaps(
+        self,
+        gaps: Sequence[tuple[str, str]],
+        *,
+        limit: int = 200,
+    ) -> str:
+        """Render coverage gaps as a capped Markdown bullet list."""
+        return _render_coverage_gaps(gaps, limit=limit)
+
+    def save(self, scan_result: Any, filepath: str, format: str | None = None) -> None:
         """
         Save report to a file.
 

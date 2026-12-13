@@ -1,0 +1,41 @@
+# Opt-in zero-egress Ghidra headless REST sidecar for binary analysis.
+# Launch with: docker compose -f deploy/docker-compose.ghidra.yml --profile ghidra up -d
+
+services:
+  ghidra-headless-rest:
+    profiles: ["ghidra"]
+    image: ghcr.io/clearwing/ghidra-headless-rest@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    user: "10001:10001"
+    read_only: true
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 4g
+    memswap_limit: 4g
+    cpus: 2.0
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=512m
+    environment:
+      GHIDRA_REST_BIND: "0.0.0.0:8090"
+      GHIDRA_REST_TOKEN: "${CLEARWING_GHIDRA_TOKEN:-}"
+    networks:
+      - ghidra-internal
+    volumes:
+      - ghidra-projects:/var/lib/ghidra:rw
+    healthcheck:
+      test: ["CMD", "/usr/bin/curl", "-fsS", "http://127.0.0.1:8090/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+networks:
+  ghidra-internal:
+    driver: bridge
+    internal: true
+
+volumes:
+  ghidra-projects:

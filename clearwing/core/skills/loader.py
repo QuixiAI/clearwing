@@ -9,6 +9,7 @@ class SkillInfo:
     name: str
     path: Path
     description: str
+    mcps: tuple[str, ...] = ()
 
 
 class SkillLoader:
@@ -38,11 +39,13 @@ class SkillLoader:
                 continue
             for md_file in sorted(directory.glob("*.md")):
                 description = self._extract_description(md_file)
+                mcps = self._extract_mcps(md_file)
                 skills.append(
                     SkillInfo(
                         name=md_file.stem,
                         path=md_file,
                         description=description,
+                        mcps=mcps,
                     )
                 )
         return skills
@@ -92,9 +95,68 @@ class SkillLoader:
             if query_lower in skill.name.lower() or query_lower in skill.description.lower()
         ]
 
+    def build_skill_index_block(self, *, max_chars: int = 1200) -> str:
+        """Render a compact names-only skill index for the system prompt.
+
+        Includes an explicit precedence rule so the model invokes and obeys
+        skills when relevant.
+        """
+        names = [s.name for s in self.list_skills()]
+        if not names:
+            return ""
+        header = (
+            "## Skills Index\n"
+            "Call `load_skills` to load playbooks before acting. "
+            "Where an invoked skill and your own plan disagree, the skill wins.\n"
+            "Available skills: "
+        )
+        budget = max(0, max_chars - len(header))
+        listed: list[str] = []
+        used = 0
+        for name in names:
+            piece = name if not listed else f", {name}"
+            if used + len(piece) > budget:
+                break
+            listed.append(name)
+            used += len(piece)
+        return header + ", ".join(listed)
+
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _extract_mcps(path: Path) -> tuple[str, ...]:
+        """Parse optional YAML frontmatter ``mcps:`` list for deferred MCP gating."""
+        text = path.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        if not lines or lines[0].strip() != "---":
+            return ()
+        mcps: list[str] = []
+        in_mcps_list = False
+        for line in lines[1:40]:
+            stripped = line.strip()
+            if stripped == "---":
+                break
+            if stripped.startswith("mcps:"):
+                rest = stripped[len("mcps:") :].strip()
+                if rest.startswith("[") and rest.endswith("]"):
+                    items = [i.strip().strip("'\"") for i in rest[1:-1].split(",")]
+                    mcps.extend(i for i in items if i)
+                    in_mcps_list = False
+                elif rest:
+                    mcps.extend(i.strip() for i in rest.split(",") if i.strip())
+                    in_mcps_list = False
+                else:
+                    in_mcps_list = True
+            elif in_mcps_list:
+                if stripped.startswith("- "):
+                    val = stripped[2:].strip().strip("'\"")
+                    if val:
+                        mcps.append(val)
+                elif stripped:
+                    in_mcps_list = False
+        return tuple(mcps)
 
     @staticmethod
     def _extract_description(path: Path) -> str:

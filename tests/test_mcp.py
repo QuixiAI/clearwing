@@ -304,6 +304,8 @@ class TestDenylist:
             "create_custom_tool",
             "connect_mcp_server",
             "kali_cleanup",
+            "approve_target",
+            "approve_intercept",
         }
 
     def test_default_denied_tools_not_registered(self, monkeypatch):

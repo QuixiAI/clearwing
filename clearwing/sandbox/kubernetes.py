@@ -8,14 +8,16 @@ this backend is selected.
 from __future__ import annotations
 
 import io
+import ipaddress
 import json
 import os
+import re
 import shlex
 import subprocess
 import tarfile
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from .backend import (
@@ -44,7 +46,7 @@ def kubernetes_namespace() -> str:
         return "default"
 
 
-def _core_v1_api():
+def _core_v1_api() -> Any:
     from kubernetes import client, config
 
     try:
@@ -228,7 +230,7 @@ class KubernetesSandbox:
             time.sleep(0.5)
         raise TimeoutError("sandbox pod did not become ready within 120 seconds")
 
-    def _stream(self, command: list[str], *, stdin: bytes | None = None):
+    def _stream(self, command: list[str], *, stdin: bytes | None = None) -> Any:
         if self._pod_name is None:
             raise RuntimeError("sandbox pod has not been started")
         from kubernetes.stream import stream
@@ -351,5 +353,281 @@ class KubernetesSandbox:
     def __enter__(self) -> KubernetesSandbox:
         return self
 
-    def __exit__(self, exc_type, exc_value, traceback) -> None:
+    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
         self.stop()
+
+
+_K8S_NAME_RE = re.compile(r"[^a-z0-9-]+")
+_DEFAULT_EXEC_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+_PROXY_PORTS: tuple[int, ...] = (3128, 1080)
+
+DEFAULT_PROXY_PROBE_TARGET = "egress-proxy:3128"
+DEFAULT_DNS_PROBE_TARGET = "kube-dns.kube-system.svc.cluster.local:53"
+DEFAULT_K8S_API_PROBE_TARGET = "10.96.0.1:443"
+DEFAULT_PUBLIC_PROBE_TARGET = "1.1.1.1:443"
+
+
+def _sanitize_k8s_name(value: str) -> str:
+    cleaned = _K8S_NAME_RE.sub("-", value.lower()).strip("-")
+    if not cleaned:
+        raise ValueError(f"invalid Kubernetes identifier: {value!r}")
+    return cleaned[:48].rstrip("-")
+
+
+def _require_non_empty(name: str, value: str) -> str:
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError(f"{name} must not be empty")
+    return stripped
+
+
+def build_worker_network_policy(task_id: str, namespace: str) -> dict[str, Any]:
+    """Build a Kubernetes NetworkPolicy confining a task worker pod.
+
+    Denies all ingress and restricts egress exclusively to the task's egress
+    proxy pod on TCP ports 3128 (HTTP proxy) and 1080 (SOCKS5 proxy).
+    """
+    tid = _require_non_empty("task_id", task_id)
+    ns = _require_non_empty("namespace", namespace)
+    safe_tid = _sanitize_k8s_name(tid)
+    return {
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "metadata": {
+            "name": f"clearwing-worker-{safe_tid}",
+            "namespace": ns,
+            "labels": {
+                "app.kubernetes.io/managed-by": "clearwing",
+                "clearwing.io/task-id": tid,
+                "clearwing.io/role": "worker",
+            },
+        },
+        "spec": {
+            "podSelector": {
+                "matchLabels": {
+                    "clearwing.io/task-id": tid,
+                    "clearwing.io/role": "worker",
+                }
+            },
+            "policyTypes": ["Ingress", "Egress"],
+            "ingress": [],
+            "egress": [
+                {
+                    "to": [
+                        {
+                            "podSelector": {
+                                "matchLabels": {
+                                    "clearwing.io/task-id": tid,
+                                    "clearwing.io/role": "egress-proxy",
+                                }
+                            }
+                        }
+                    ],
+                    "ports": [
+                        {"protocol": "TCP", "port": port}
+                        for port in _PROXY_PORTS
+                    ],
+                }
+            ],
+        },
+    }
+
+
+def _build_ip_block_peers(
+    scope_cidrs: Sequence[str],
+    denied_cidrs: Sequence[str],
+) -> list[dict[str, Any]]:
+    allowed_nets = [
+        ipaddress.ip_network(cidr, strict=False)
+        for cidr in (scope_cidrs if scope_cidrs else ("0.0.0.0/0",))
+    ]
+    denied_nets = [ipaddress.ip_network(cidr, strict=False) for cidr in denied_cidrs]
+
+    peers: list[dict[str, Any]] = []
+    for allowed in allowed_nets:
+        # Skip an allowed CIDR completely if it is equal to or contained in a denied CIDR.
+        if any(
+            d.version == allowed.version and allowed.subnet_of(d)  # type: ignore[arg-type]
+            for d in denied_nets
+        ):
+            continue
+        exceptions = [
+            str(d)
+            for d in denied_nets
+            if d.version == allowed.version and d.subnet_of(allowed)  # type: ignore[arg-type]
+        ]
+        ip_block: dict[str, Any] = {"cidr": str(allowed)}
+        if exceptions:
+            ip_block["except"] = exceptions
+        peers.append({"ipBlock": ip_block})
+    return peers
+
+
+def build_proxy_network_policy(
+    task_id: str,
+    namespace: str,
+    *,
+    denied_cidrs: Sequence[str] = (),
+    scope_cidrs: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Build a Kubernetes NetworkPolicy for a task's egress proxy pod.
+
+    Allows ingress only from the matching task worker pod on ports 3128 & 1080.
+    Allows egress only to cluster DNS (UDP/TCP 53) and allowed public or
+    ``scope_cidrs`` excluding any ``denied_cidrs``.
+    """
+    tid = _require_non_empty("task_id", task_id)
+    ns = _require_non_empty("namespace", namespace)
+    safe_tid = _sanitize_k8s_name(tid)
+
+    dns_egress: dict[str, Any] = {
+        "to": [
+            {
+                "namespaceSelector": {
+                    "matchLabels": {"kubernetes.io/metadata.name": "kube-system"}
+                },
+                "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}},
+            }
+        ],
+        "ports": [
+            {"protocol": "UDP", "port": 53},
+            {"protocol": "TCP", "port": 53},
+        ],
+    }
+
+    egress_rules: list[dict[str, Any]] = [dns_egress]
+    ip_peers = _build_ip_block_peers(scope_cidrs, denied_cidrs)
+    if ip_peers:
+        egress_rules.append({"to": ip_peers})
+
+    return {
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "metadata": {
+            "name": f"clearwing-proxy-{safe_tid}",
+            "namespace": ns,
+            "labels": {
+                "app.kubernetes.io/managed-by": "clearwing",
+                "clearwing.io/task-id": tid,
+                "clearwing.io/role": "egress-proxy",
+            },
+        },
+        "spec": {
+            "podSelector": {
+                "matchLabels": {
+                    "clearwing.io/task-id": tid,
+                    "clearwing.io/role": "egress-proxy",
+                }
+            },
+            "policyTypes": ["Ingress", "Egress"],
+            "ingress": [
+                {
+                    "from": [
+                        {
+                            "podSelector": {
+                                "matchLabels": {
+                                    "clearwing.io/task-id": tid,
+                                    "clearwing.io/role": "worker",
+                                }
+                            }
+                        }
+                    ],
+                    "ports": [
+                        {"protocol": "TCP", "port": port}
+                        for port in _PROXY_PORTS
+                    ],
+                }
+            ],
+            "egress": egress_rules,
+        },
+    }
+
+
+def kube_exec_argv(
+    argv: Sequence[str],
+    *,
+    env: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Wrap an exec argv with ``env -i`` to strip kubelet-injected variables.
+
+    Explicitly strips ``KUBERNETES_SERVICE_*`` keys even if supplied in ``env``,
+    and injects a minimal default ``PATH`` unless overridden.
+    """
+    cmd = list(argv)
+    if not cmd:
+        raise ValueError("argv must not be empty")
+
+    cleaned_env: dict[str, str] = {"PATH": _DEFAULT_EXEC_PATH}
+    if env:
+        for key, value in env.items():
+            if not key or "=" in key or "\x00" in key:
+                raise ValueError(f"invalid environment variable name: {key!r}")
+            if key.startswith("KUBERNETES_SERVICE_"):
+                continue
+            cleaned_env[key] = value
+
+    wrapped = ["env", "-i"]
+    for key, value in cleaned_env.items():
+        wrapped.append(f"{key}={value}")
+    wrapped.extend(cmd)
+    return wrapped
+
+
+def _run_probe(probe_fn: Callable[[str], bool], target: str, label: str) -> bool:
+    try:
+        return bool(probe_fn(target))
+    except Exception as exc:  # noqa: BLE001 - fail closed with context
+        raise RuntimeError(f"CNI probe {label!r} ({target}) raised an error: {exc}") from exc
+
+
+def wait_network_ready(
+    worker_probe_fn: Callable[[str], bool],
+    proxy_probe_fn: Callable[[str], bool],
+    *,
+    max_attempts: int = 1,
+    retry_delay: float = 0.5,
+    proxy_target: str = DEFAULT_PROXY_PROBE_TARGET,
+    dns_target: str = DEFAULT_DNS_PROBE_TARGET,
+    k8s_api_target: str = DEFAULT_K8S_API_PROBE_TARGET,
+    public_target: str = DEFAULT_PUBLIC_PROBE_TARGET,
+) -> None:
+    """Run 4 active fail-closed CNI enforcement probes before admitting exec.
+
+    Probes verified:
+      1. ``worker -> proxy`` succeeds.
+      2. ``proxy -> DNS`` succeeds.
+      3. ``worker -> K8s API`` and ``worker -> public IP`` are BLOCKED.
+      4. ``proxy -> K8s API`` is BLOCKED.
+
+    Raises ``RuntimeError`` if any probe fails after ``max_attempts``.
+    """
+    if max_attempts < 1:
+        raise ValueError("max_attempts must be >= 1")
+
+    last_failures: list[str] = []
+    for attempt in range(max_attempts):
+        failures: list[str] = []
+
+        if not _run_probe(worker_probe_fn, proxy_target, "worker->proxy"):
+            failures.append(f"worker->proxy ({proxy_target}) failed")
+
+        if not _run_probe(proxy_probe_fn, dns_target, "proxy->dns"):
+            failures.append(f"proxy->dns ({dns_target}) failed")
+
+        if _run_probe(worker_probe_fn, k8s_api_target, "worker->k8s-api"):
+            failures.append(f"worker->k8s-api ({k8s_api_target}) was NOT blocked")
+
+        if _run_probe(worker_probe_fn, public_target, "worker->public-ip"):
+            failures.append(f"worker->public-ip ({public_target}) was NOT blocked")
+
+        if _run_probe(proxy_probe_fn, k8s_api_target, "proxy->k8s-api"):
+            failures.append(f"proxy->k8s-api ({k8s_api_target}) was NOT blocked")
+
+        if not failures:
+            return
+
+        last_failures = failures
+        if attempt + 1 < max_attempts and retry_delay > 0:
+            time.sleep(retry_delay)
+
+    raise RuntimeError("CNI network readiness probes failed: " + "; ".join(last_failures))

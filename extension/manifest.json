@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "Clearwing Traffic Capture",
+  "version": "0.1.0",
+  "description": "Captures active-tab text HTTP exchanges via chrome.debugger and streams batches to Clearwing.",
+  "permissions": [
+    "debugger",
+    "activeTab",
+    "storage",
+    "tabs"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Clearwing Traffic Capture"
+  }
+}

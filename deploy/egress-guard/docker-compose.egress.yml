@@ -1,0 +1,19 @@
+services:
+  egress-guard:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: clearwing-egress-guard
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    environment:
+      WORKER_SUBNET: "${WORKER_SUBNET:-172.30.0.0/24}"
+      DNSMASQ_IP: "${DNSMASQ_IP:-172.30.0.1}"
+      UPSTREAM_DNS: "${UPSTREAM_DNS:-1.1.1.1}"
+      SCOPE_FILE: "${SCOPE_FILE:-/etc/clearwing-egress/scope.txt}"
+      EGRESS_FILTER_GATEWAY: "${EGRESS_FILTER_GATEWAY:-0}"
+    volumes:
+      - "${EGRESS_SCOPE_DIR:-./scope}:/etc/clearwing-egress:ro"
+    restart: unless-stopped

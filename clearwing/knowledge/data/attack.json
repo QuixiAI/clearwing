@@ -1,0 +1,254 @@
+[
+  {
+    "description": "Adversaries may abuse command and script interpreters to execute commands, scripts, or binaries. These interfaces and languages provide ways of interacting with computer systems and are a common feature across many different platforms.",
+    "id": "T1059",
+    "name": "Command and Scripting Interpreter",
+    "platforms": ["Linux", "macOS", "Windows"],
+    "tactics": ["execution"],
+    "tags": ["command", "shell", "script", "interpreter", "execution", "rce", "bash", "powershell"],
+    "url": "https://attack.mitre.org/techniques/T1059/"
+  },
+  {
+    "description": "Adversaries may abuse PowerShell commands and scripts for execution. PowerShell is a powerful interactive command-line interface and scripting environment included in the Windows operating system.",
+    "id": "T1059.001",
+    "name": "Command and Scripting Interpreter: PowerShell",
+    "platforms": ["Windows"],
+    "tactics": ["execution"],
+    "tags": ["powershell", "script", "windows", "execution", "command"],
+    "url": "https://attack.mitre.org/techniques/T1059/001/"
+  },
+  {
+    "description": "Adversaries may abuse Unix shell commands and scripts for execution. Unix shells are the primary command prompt on Linux and macOS systems, though many variations of the Unix shell exist.",
+    "id": "T1059.004",
+    "name": "Command and Scripting Interpreter: Unix Shell",
+    "platforms": ["Linux", "macOS"],
+    "tactics": ["execution"],
+    "tags": ["unix", "shell", "bash", "sh", "linux", "macos", "execution"],
+    "url": "https://attack.mitre.org/techniques/T1059/004/"
+  },
+  {
+    "description": "Adversaries may abuse Python commands and scripts for execution. Python is a very popular scripting and programming language with capabilities to perform many functions.",
+    "id": "T1059.006",
+    "name": "Command and Scripting Interpreter: Python",
+    "platforms": ["Linux", "macOS", "Windows"],
+    "tactics": ["execution"],
+    "tags": ["python", "script", "interpreter", "execution"],
+    "url": "https://attack.mitre.org/techniques/T1059/006/"
+  },
+  {
+    "description": "Adversaries may attempt to get a listing of open application ports and services running on remote hosts, including local network infrastructure, to inform subsequent exploitation.",
+    "id": "T1046",
+    "name": "Network Service Discovery",
+    "platforms": ["Containers", "IaaS", "Linux", "macOS", "Windows"],
+    "tactics": ["discovery"],
+    "tags": ["network", "port-scan", "service", "discovery", "reconnaissance", "nmap"],
+    "url": "https://attack.mitre.org/techniques/T1046/"
+  },
+  {
+    "description": "Adversaries may use Valid Accounts to log into a service that accepts remote connections, such as telnet, SSH, and VNC, to move laterally within an environment.",
+    "id": "T1021",
+    "name": "Remote Services",
+    "platforms": ["Containers", "Linux", "macOS", "Windows"],
+    "tactics": ["lateral-movement"],
+    "tags": ["remote", "ssh", "rdp", "smb", "winrm", "lateral-movement"],
+    "url": "https://attack.mitre.org/techniques/T1021/"
+  },
+  {
+    "description": "Adversaries may use Valid Accounts to log into a computer using the Remote Desktop Protocol (RDP) to perform actions as the logged-on user.",
+    "id": "T1021.001",
+    "name": "Remote Services: Remote Desktop Protocol",
+    "platforms": ["Windows"],
+    "tactics": ["lateral-movement"],
+    "tags": ["rdp", "remote-desktop", "windows", "lateral-movement"],
+    "url": "https://attack.mitre.org/techniques/T1021/001/"
+  },
+  {
+    "description": "Adversaries may use Valid Accounts to log into remote machines using Secure Shell (SSH) and execute commands as the authenticated user.",
+    "id": "T1021.004",
+    "name": "Remote Services: SSH",
+    "platforms": ["Linux", "macOS"],
+    "tactics": ["lateral-movement"],
+    "tags": ["ssh", "remote", "linux", "macos", "lateral-movement"],
+    "url": "https://attack.mitre.org/techniques/T1021/004/"
+  },
+  {
+    "description": "Adversaries may exploit software vulnerabilities in an attempt to elevate privileges. Exploitation of a software vulnerability occurs when an adversary takes advantage of a programming error in a program, service, or within the operating system software or kernel itself.",
+    "id": "T1068",
+    "name": "Exploitation for Privilege Escalation",
+    "platforms": ["Containers", "Linux", "macOS", "Windows"],
+    "tactics": ["privilege-escalation"],
+    "tags": ["privilege-escalation", "privesc", "exploit", "kernel", "vulnerability"],
+    "url": "https://attack.mitre.org/techniques/T1068/"
+  },
+  {
+    "description": "Adversaries may communicate using OSI application layer protocols to avoid detection and network filtering by blending in with existing traffic, such as HTTP, HTTPS, DNS, or SMTP.",
+    "id": "T1071",
+    "name": "Application Layer Protocol",
+    "platforms": ["Linux", "macOS", "Network", "Windows"],
+    "tactics": ["command-and-control"],
+    "tags": ["c2", "http", "https", "dns", "protocol", "command-and-control"],
+    "url": "https://attack.mitre.org/techniques/T1071/"
+  },
+  {
+    "description": "Adversaries may obtain and abuse credentials of existing accounts as a means of gaining Initial Access, Persistence, Privilege Escalation, or Defense Evasion.",
+    "id": "T1078",
+    "name": "Valid Accounts",
+    "platforms": ["Containers", "IaaS", "Linux", "macOS", "SaaS", "Windows"],
+    "tactics": ["defense-evasion", "initial-access", "persistence", "privilege-escalation"],
+    "tags": ["credentials", "accounts", "authentication", "login", "default-credentials"],
+    "url": "https://attack.mitre.org/techniques/T1078/"
+  },
+  {
+    "description": "Adversaries may enumerate files and directories or search in specific locations of a host or network share for certain information within a file system.",
+    "id": "T1083",
+    "name": "File and Directory Discovery",
+    "platforms": ["Linux", "macOS", "Windows"],
+    "tactics": ["discovery"],
+    "tags": ["file", "directory", "enumeration", "discovery", "filesystem"],
+    "url": "https://attack.mitre.org/techniques/T1083/"
+  },
+  {
+    "description": "Adversaries may use brute force techniques to gain access to accounts when passwords are unknown or when password hashes are obtained, including password guessing, dictionary attacks, and credential stuffing.",
+    "id": "T1110",
+    "name": "Brute Force",
+    "platforms": ["Containers", "IaaS", "Linux", "macOS", "SaaS", "Windows"],
+    "tactics": ["credential-access"],
+    "tags": ["brute-force", "password", "spraying", "stuffing", "authentication", "credential-access"],
+    "url": "https://attack.mitre.org/techniques/T1110/"
+  },
+  {
+    "description": "Adversaries may leverage external-facing remote services such as VPNs, Citrix, and other access mechanisms to initially access and persist within a network.",
+    "id": "T1133",
+    "name": "External Remote Services",
+    "platforms": ["Containers", "Linux", "Windows"],
+    "tactics": ["initial-access", "persistence"],
+    "tags": ["vpn", "remote", "external", "initial-access", "persistence"],
+    "url": "https://attack.mitre.org/techniques/T1133/"
+  },
+  {
+    "description": "Adversaries may attempt to take advantage of a weakness in an Internet-facing host or system to initially access a network. The weakness may be a bug, a glitch, or a design vulnerability in web servers, databases, or APIs.",
+    "id": "T1190",
+    "name": "Exploit Public-Facing Application",
+    "platforms": ["Containers", "IaaS", "Linux", "Network", "Windows"],
+    "tactics": ["initial-access"],
+    "tags": ["web", "api", "public-facing", "exploit", "sqli", "rce", "ssrf", "initial-access"],
+    "url": "https://attack.mitre.org/techniques/T1190/"
+  },
+  {
+    "description": "Adversaries may manipulate products or product delivery mechanisms prior to receipt by a final consumer for the purpose of data or system compromise.",
+    "id": "T1195",
+    "name": "Supply Chain Compromise",
+    "platforms": ["Linux", "macOS", "Windows"],
+    "tactics": ["initial-access"],
+    "tags": ["supply-chain", "dependency", "package", "ci-cd", "initial-access"],
+    "url": "https://attack.mitre.org/techniques/T1195/"
+  },
+  {
+    "description": "Adversaries may exploit a software vulnerability in an internal client or server service to move laterally across a network.",
+    "id": "T1210",
+    "name": "Exploitation of Remote Services",
+    "platforms": ["Linux", "macOS", "Windows"],
+    "tactics": ["lateral-movement"],
+    "tags": ["remote-service", "exploit", "lateral-movement", "smb", "rpc"],
+    "url": "https://attack.mitre.org/techniques/T1210/"
+  },
+  {
+    "description": "Adversaries may attempt to access credentials and sensitive data stored in unsecured files, environment variables, registries, or configuration stores.",
+    "id": "T1552",
+    "name": "Unsecured Credentials",
+    "platforms": ["Containers", "IaaS", "Linux", "macOS", "Windows"],
+    "tactics": ["credential-access"],
+    "tags": ["credentials", "secrets", "config", "env", "keys", "tokens", "hardcoded"],
+    "url": "https://attack.mitre.org/techniques/T1552/"
+  },
+  {
+    "description": "Adversaries may search local file systems and remote file shares for files containing insecurely stored credentials such as .env files, scripts, or backup archives.",
+    "id": "T1552.001",
+    "name": "Unsecured Credentials: Credentials In Files",
+    "platforms": ["Containers", "Linux", "macOS", "Windows"],
+    "tactics": ["credential-access"],
+    "tags": ["credentials", "files", "dotenv", "secrets", "passwords"],
+    "url": "https://attack.mitre.org/techniques/T1552/001/"
+  },
+  {
+    "description": "Adversaries may access the Instance Metadata API to collect credentials and other sensitive data on cloud instances (e.g., AWS IMDS, GCP metadata, Azure IMDS).",
+    "id": "T1552.005",
+    "name": "Unsecured Credentials: Cloud Instance Metadata API",
+    "platforms": ["IaaS"],
+    "tactics": ["credential-access"],
+    "tags": ["cloud", "imds", "metadata", "ssrf", "aws", "gcp", "azure", "credentials"],
+    "url": "https://attack.mitre.org/techniques/T1552/005/"
+  },
+  {
+    "description": "Adversaries may backdoor web servers with web shells to establish persistent access to systems, typically by uploading or modifying server-side scripts such as PHP, JSP, or ASPX.",
+    "id": "T1505.003",
+    "name": "Server Software Component: Web Shell",
+    "platforms": ["Linux", "Network", "Windows"],
+    "tactics": ["persistence"],
+    "tags": ["webshell", "backdoor", "upload", "web", "persistence"],
+    "url": "https://attack.mitre.org/techniques/T1505/003/"
+  },
+  {
+    "description": "Adversaries may circumvent mechanisms designed to control elevated privileges to gain higher-level permissions, such as abusing sudoers rules, setuid binaries, or UAC.",
+    "id": "T1548",
+    "name": "Abuse Elevation Control Mechanism",
+    "platforms": ["Linux", "macOS", "Windows"],
+    "tactics": ["defense-evasion", "privilege-escalation"],
+    "tags": ["sudo", "suid", "uac", "privilege-escalation", "elevation"],
+    "url": "https://attack.mitre.org/techniques/T1548/"
+  },
+  {
+    "description": "Adversaries may steal web session cookies or tokens to bypass authentication and access web applications or cloud services as a valid user.",
+    "id": "T1539",
+    "name": "Steal Web Session Cookie",
+    "platforms": ["Linux", "SaaS", "macOS", "Windows"],
+    "tactics": ["credential-access"],
+    "tags": ["cookie", "session", "hijacking", "xss", "token", "web"],
+    "url": "https://attack.mitre.org/techniques/T1539/"
+  },
+  {
+    "description": "Adversaries may steal application access tokens such as OAuth or JWT bearer tokens as a means of acquiring credentials to access remote systems and resources.",
+    "id": "T1528",
+    "name": "Steal Application Access Token",
+    "platforms": ["IaaS", "SaaS"],
+    "tactics": ["credential-access"],
+    "tags": ["oauth", "jwt", "token", "bearer", "api", "credential-access"],
+    "url": "https://attack.mitre.org/techniques/T1528/"
+  },
+  {
+    "description": "Adversaries may break out of a container to gain access to the underlying host via misconfigured mounts, privileged flags, or kernel vulnerabilities.",
+    "id": "T1611",
+    "name": "Escape to Host",
+    "platforms": ["Containers"],
+    "tactics": ["privilege-escalation"],
+    "tags": ["container", "docker", "kubernetes", "escape", "privilege-escalation"],
+    "url": "https://attack.mitre.org/techniques/T1611/"
+  },
+  {
+    "description": "Adversaries may attempt to dump credentials from operating system memory, SAM database, /etc/shadow, or LSASS to obtain account login and credential material.",
+    "id": "T1003",
+    "name": "OS Credential Dumping",
+    "platforms": ["Linux", "macOS", "Windows"],
+    "tactics": ["credential-access"],
+    "tags": ["lsass", "sam", "shadow", "hashes", "mimikatz", "credential-dumping"],
+    "url": "https://attack.mitre.org/techniques/T1003/"
+  },
+  {
+    "description": "Adversaries may execute active reconnaissance scans to gather information about victim infrastructure, open ports, and exposed vulnerabilities.",
+    "id": "T1595",
+    "name": "Active Scanning",
+    "platforms": ["PRE"],
+    "tactics": ["reconnaissance"],
+    "tags": ["scanning", "reconnaissance", "vulnerability-scanning", "enumeration"],
+    "url": "https://attack.mitre.org/techniques/T1595/"
+  },
+  {
+    "description": "Adversaries may forge web credentials such as SAML assertions, OAuth tokens, or session cookies by compromising signing keys or exploiting signature verification flaws.",
+    "id": "T1606",
+    "name": "Forge Web Credentials",
+    "platforms": ["IaaS", "SaaS"],
+    "tactics": ["credential-access"],
+    "tags": ["jwt", "saml", "cookie", "forge", "signing", "authentication"],
+    "url": "https://attack.mitre.org/techniques/T1606/"
+  }
+]

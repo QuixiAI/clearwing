@@ -5,12 +5,55 @@ import os
 import sys
 from typing import Any
 
-_DEFAULT_DENIED_TOOLS = "create_custom_tool,connect_mcp_server,kali_cleanup"
+MAX_JSONRPC_LINE_BYTES: int = 1024 * 1024
+MAX_MCP_RESPONSE_BYTES: int = 512 * 1024
+
+_DEFAULT_DENIED_TOOLS = (
+    "create_custom_tool,connect_mcp_server,kali_cleanup,approve_target,approve_intercept"
+)
 
 
 def _denied_tools() -> set[str]:
     raw = os.environ.get("CLEARWING_MCP_DENIED_TOOLS", _DEFAULT_DENIED_TOOLS)
     return {t.strip() for t in raw.split(",") if t.strip()}
+
+
+def validate_jsonrpc_line(raw: bytes) -> dict[str, Any]:
+    """Validate and parse a single UTF-8 JSON-RPC request line.
+
+    Enforces ``MAX_JSONRPC_LINE_BYTES`` and requires the decoded JSON payload
+    to be a JSON object (``dict``).
+    """
+    if len(raw) > MAX_JSONRPC_LINE_BYTES:
+        raise ValueError(
+            f"JSON-RPC line exceeds maximum size of {MAX_JSONRPC_LINE_BYTES} bytes "
+            f"(got {len(raw)})"
+        )
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Invalid UTF-8 in JSON-RPC line: {exc}") from exc
+
+    parsed = json.loads(text)
+    if not isinstance(parsed, dict):
+        raise ValueError("JSON-RPC request must be a JSON object")
+    return parsed
+
+
+def cap_mcp_response(text: str, *, max_bytes: int = MAX_MCP_RESPONSE_BYTES) -> str:
+    """Cap an outbound MCP response string to ``max_bytes`` UTF-8 bytes."""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+
+    marker = f"\n... [truncated to {max_bytes} bytes]"
+    marker_bytes = marker.encode("utf-8")
+    if len(marker_bytes) >= max_bytes:
+        return marker_bytes[:max_bytes].decode("utf-8", errors="ignore")
+
+    budget = max_bytes - len(marker_bytes)
+    clipped = encoded[:budget].decode("utf-8", errors="ignore")
+    return clipped + marker
 
 
 class MCPServer:
@@ -28,7 +71,7 @@ class MCPServer:
     # Tool registration
     # ------------------------------------------------------------------
 
-    def _tool_to_mcp(self, tool: Any) -> tuple[str, str, dict]:
+    def _tool_to_mcp(self, tool: Any) -> tuple[str, str, dict[str, Any]]:
         """Convert a Clearwing tool to MCP tool registration.
 
         Returns:
@@ -51,9 +94,10 @@ class MCPServer:
         """Register all Clearwing tools as MCP-compatible tool definitions.
 
         Tools whose names appear in ``CLEARWING_MCP_DENIED_TOOLS`` (default:
-        ``create_custom_tool,connect_mcp_server,kali_cleanup``) are skipped so
-        the MCP surface cannot be used to spawn processes, register runtime
-        code, or tear down the isolation container.
+        ``create_custom_tool,connect_mcp_server,kali_cleanup,approve_target,approve_intercept``)
+        are skipped so the MCP surface cannot be used to spawn processes, register
+        runtime code, tear down the isolation container, or self-approve gated
+        operations.
         """
         from clearwing.agent.tools import get_all_tools
 
@@ -72,7 +116,7 @@ class MCPServer:
     # JSON-RPC request handling
     # ------------------------------------------------------------------
 
-    def handle_request(self, request: dict) -> dict | None:
+    def handle_request(self, request: dict[str, Any]) -> dict[str, Any] | None:
         """Handle a single JSON-RPC request."""
         method = request.get("method", "")
         req_id = request.get("id")
@@ -89,7 +133,7 @@ class MCPServer:
         else:
             return self._error_response(req_id, -32601, f"Method not found: {method}")
 
-    def _handle_initialize(self, req_id: Any, params: dict) -> dict:
+    def _handle_initialize(self, req_id: Any, params: dict[str, Any]) -> dict[str, Any]:
         return {
             "jsonrpc": "2.0",
             "id": req_id,
@@ -103,7 +147,7 @@ class MCPServer:
             },
         }
 
-    def _handle_tools_list(self, req_id: Any) -> dict:
+    def _handle_tools_list(self, req_id: Any) -> dict[str, Any]:
         tools: list[dict[str, Any]] = []
         for name, info in self._tools.items():
             tools.append(
@@ -115,7 +159,7 @@ class MCPServer:
             )
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}}
 
-    def _handle_tools_call(self, req_id: Any, params: dict) -> dict:
+    def _handle_tools_call(self, req_id: Any, params: dict[str, Any]) -> dict[str, Any]:
         tool_name = params.get("name")
         arguments = params.get("arguments", {})
 
@@ -129,7 +173,7 @@ class MCPServer:
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "content": [{"type": "text", "text": content}],
+                    "content": [{"type": "text", "text": cap_mcp_response(content)}],
                     "isError": False,
                 },
             }
@@ -138,7 +182,7 @@ class MCPServer:
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "content": [{"type": "text", "text": f"Error: {e}"}],
+                    "content": [{"type": "text", "text": cap_mcp_response(f"Error: {e}")}],
                     "isError": True,
                 },
             }
@@ -147,7 +191,7 @@ class MCPServer:
     # Helpers
     # ------------------------------------------------------------------
 
-    def _error_response(self, req_id: Any, code: int, message: str) -> dict:
+    def _error_response(self, req_id: Any, code: int, message: str) -> dict[str, Any]:
         return {
             "jsonrpc": "2.0",
             "id": req_id,
@@ -161,16 +205,20 @@ class MCPServer:
     def run(self) -> None:
         """Run the stdio transport loop."""
         for line in sys.stdin:
-            line = line.strip()
-            if not line:
+            stripped = line.strip()
+            if not stripped:
                 continue
             try:
-                request = json.loads(line)
+                request = validate_jsonrpc_line(stripped.encode("utf-8"))
                 response = self.handle_request(request)
                 if response is not None:
                     sys.stdout.write(json.dumps(response) + "\n")
                     sys.stdout.flush()
             except json.JSONDecodeError:
                 err = self._error_response(None, -32700, "Parse error")
+                sys.stdout.write(json.dumps(err) + "\n")
+                sys.stdout.flush()
+            except ValueError as exc:
+                err = self._error_response(None, -32600, f"Invalid Request: {exc}")
                 sys.stdout.write(json.dumps(err) + "\n")
                 sys.stdout.flush()

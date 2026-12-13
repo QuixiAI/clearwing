@@ -88,11 +88,12 @@ def compute_metrics(result: Any) -> EvalMetrics:
 
     sev_dist: dict[str, int] = {}
     for f in verified:
-        sev = (
-            f.get("severity_verified") or f.get("severity", "info")
+        raw_sev = (
+            f.get("severity_verified") or f.get("severity")
             if hasattr(f, "get")
-            else getattr(f, "severity_verified", None) or getattr(f, "severity", "info")
+            else getattr(f, "severity_verified", None) or getattr(f, "severity", None)
         )
+        sev = str(raw_sev) if raw_sev else "info"
         sev_dist[sev] = sev_dist.get(sev, 0) + 1
 
     ev_dist: dict[str, int] = {}
@@ -175,6 +176,37 @@ def aggregate_runs(
     )
 
     return mean_metrics, stddevs
+
+
+_WILSON_Z_95: float = 1.959963984540054
+
+
+def wilson_ci_95(successes: int, total: int) -> tuple[float, float, float]:
+    """Compute point estimate and 95% Wilson score confidence interval.
+
+    Returns ``(rate, lower, upper)`` with all values clamped to ``[0.0, 1.0]``.
+    Returns ``(0.0, 0.0, 0.0)`` when ``total == 0``.
+    """
+    if total < 0:
+        raise ValueError(f"total must be non-negative, got {total}")
+    if successes < 0 or successes > total:
+        raise ValueError(
+            f"successes must be between 0 and total ({total}), got {successes}"
+        )
+    if total == 0:
+        return (0.0, 0.0, 0.0)
+
+    p = successes / total
+    z = _WILSON_Z_95
+    z2 = z * z
+    denom = 1.0 + z2 / total
+    center = (p + z2 / (2.0 * total)) / denom
+    margin = (z * math.sqrt((p * (1.0 - p) + z2 / (4.0 * total)) / total)) / denom
+
+    rate = max(0.0, min(1.0, p))
+    lower = 0.0 if successes == 0 else max(0.0, min(1.0, center - margin))
+    upper = 1.0 if successes == total else max(0.0, min(1.0, center + margin))
+    return (rate, lower, upper)
 
 
 def save_eval_result(result: EvalResult, path: str) -> None:

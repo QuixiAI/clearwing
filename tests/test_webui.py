@@ -15,9 +15,9 @@ AUTH = {"X-API-Key": API_KEY}
 
 
 @pytest.fixture
-def app(monkeypatch):
+def app(monkeypatch, tmp_path):
     monkeypatch.setenv("CLEARWING_WEB_API_KEY", API_KEY)
-    return create_app()
+    return create_app(state_dir=tmp_path / "web")
 
 
 @pytest.fixture
@@ -26,9 +26,9 @@ def client(app):
 
 
 @pytest.fixture
-def unauth_app(monkeypatch):
+def unauth_app(monkeypatch, tmp_path):
     monkeypatch.delenv("CLEARWING_WEB_API_KEY", raising=False)
-    return create_app()
+    return create_app(state_dir=tmp_path / "web_unauth")
 
 
 @pytest.fixture
@@ -49,7 +49,7 @@ class TestSessionEndpoints:
     def test_list_sessions_empty(self, client):
         with patch("clearwing.data.memory.SessionStore") as mock_store:
             mock_store.return_value.list_sessions.return_value = []
-            resp = client.get("/api/sessions")
+            resp = client.get("/api/sessions", headers=AUTH)
             assert resp.status_code == 200
             assert resp.json() == []
 
@@ -65,7 +65,7 @@ class TestSessionEndpoints:
 
         with patch("clearwing.data.memory.SessionStore") as mock_store:
             mock_store.return_value.list_sessions.return_value = [mock_session]
-            resp = client.get("/api/sessions")
+            resp = client.get("/api/sessions", headers=AUTH)
             assert resp.status_code == 200
             data = resp.json()
             assert len(data) == 1
@@ -89,7 +89,7 @@ class TestSessionEndpoints:
 
         with patch("clearwing.data.memory.SessionStore") as mock_store:
             mock_store.return_value.load.return_value = mock_session
-            resp = client.get("/api/sessions/abc123")
+            resp = client.get("/api/sessions/abc123", headers=AUTH)
             assert resp.status_code == 200
             data = resp.json()
             assert data["session_id"] == "abc123"
@@ -98,7 +98,7 @@ class TestSessionEndpoints:
     def test_get_session_not_found(self, client):
         with patch("clearwing.data.memory.SessionStore") as mock_store:
             mock_store.return_value.load.return_value = None
-            resp = client.get("/api/sessions/nonexistent")
+            resp = client.get("/api/sessions/nonexistent", headers=AUTH)
             assert resp.status_code == 404
 
 
@@ -111,13 +111,13 @@ class TestMetricsEndpoints:
             mock_summary.total_cost_usd = 0.05
             mock_summary.tool_calls = 10
             mock_tracker.return_value.get_summary.return_value = mock_summary
-            resp = client.get("/api/metrics")
+            resp = client.get("/api/metrics", headers=AUTH)
             assert resp.status_code == 200
             data = resp.json()
             assert data["input_tokens"] == 1000
 
     def test_prometheus_metrics(self, client):
-        resp = client.get("/api/metrics/prometheus")
+        resp = client.get("/api/metrics/prometheus", headers=AUTH)
         assert resp.status_code == 200
 
 
@@ -253,10 +253,10 @@ class TestOperateDisabledWithoutKey:
             with unauth_client.websocket_connect("/ws/agent"):
                 pass
 
-    def test_log_emitted(self, monkeypatch, caplog):
+    def test_log_emitted(self, monkeypatch, caplog, tmp_path):
         monkeypatch.delenv("CLEARWING_WEB_API_KEY", raising=False)
         with caplog.at_level("ERROR", logger="clearwing.ui.web.app"):
-            create_app()
+            create_app(state_dir=tmp_path / "web_log")
         assert any("CLEARWING_WEB_API_KEY" in r.message for r in caplog.records)
 
 

@@ -4,6 +4,7 @@ import ast
 import asyncio
 import json
 import logging
+import os
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -21,14 +22,31 @@ from clearwing.llm.messages import (
     ToolMessage,
     _coerce_chat_messages,
 )
-from clearwing.llm.native import NativeToolSpec, response_text
+from clearwing.llm.native import NativeToolSpec, last_finish_reason, response_text
+from clearwing.observability.context_telemetry import (
+    ContextSizingRow,
+    ContextTelemetryStore,
+    is_context_telemetry_enabled,
+)
 from clearwing.observability.otel import get_oi_tracer
 from clearwing.observability.telemetry import CostTracker
 from clearwing.providers.binding import AgentLimits
 from clearwing.safety.audit import AuditLogger
 from clearwing.safety.guardrails import InputGuardrail, OutputGuardrail
+from clearwing.safety.guardrails.attribution import classify_tool_outcome
+from clearwing.safety.guardrails.envelope import DataEnvelope
+from clearwing.safety.guardrails.framing import format_platform_block
 
+from .diagnostics import RunDiagnostics, TerminalReason
+from .loop_guards import (
+    FailLoopDetectedError,
+    FailLoopDetector,
+    PollLoopDetectedError,
+    PollLoopDetector,
+)
 from .protocols import KnowledgeGraphPopulator, LLMInvokable, StateUpdater, SystemPromptFactory
+from .spill import ToolOutputSpiller
+from .tool_rag import DeferredMCPRegistry, ToolEntry, ToolRAGProjector
 from .tooling import AgentTool, InterruptRequest, tool_execution_context
 
 logger = logging.getLogger(__name__)
@@ -140,6 +158,43 @@ class NativeAgentGraph:
         self.on_text_delta: Callable[[str], None] | None = None
         self._state: dict[str, dict[str, Any]] = {}
         self._pending: dict[str, _PendingToolResume | None] = {}
+        self.diagnostics = RunDiagnostics()
+        self.fail_loop_detector = FailLoopDetector()
+        self.poll_loop_detector = PollLoopDetector()
+        self.deferred_mcp = DeferredMCPRegistry()
+        self.tool_rag = ToolRAGProjector(
+            core_tools=frozenset(
+                {
+                    "kali_execute",
+                    "record_finding",
+                    "load_skills",
+                    "scan_ports",
+                    "proxy_request",
+                    "validate_target",
+                }
+            )
+        )
+        self.spiller: ToolOutputSpiller | None = None
+        if session_id:
+            try:
+                from clearwing.core.config import clearwing_home
+
+                self.spiller = ToolOutputSpiller(
+                    base_dir=clearwing_home() / "spill" / session_id,
+                    max_inline_bytes=24000,
+                )
+            except Exception:
+                logger.debug("Failed to initialize ToolOutputSpiller", exc_info=True)
+        self.context_telemetry: ContextTelemetryStore | None = None
+        if is_context_telemetry_enabled():
+            try:
+                from clearwing.core.config import clearwing_home
+
+                self.context_telemetry = ContextTelemetryStore(
+                    db_path=clearwing_home() / "context_telemetry.db"
+                )
+            except Exception:
+                logger.debug("Failed to initialize ContextTelemetryStore", exc_info=True)
 
         self.cost_tracker = (
             CostTracker() if enable_cost_tracker and capabilities.has("telemetry") else None
@@ -239,6 +294,8 @@ class NativeAgentGraph:
         while True:
             if max_steps is not None and steps >= max_steps:
                 logger.info("agent loop stopped: reached max_steps=%d", max_steps)
+                self.diagnostics.terminal_reason = TerminalReason.MAX_STEPS
+                state["terminal_reason"] = self.diagnostics.terminal_reason.value
                 break
             assistant_event = await self._aassistant_step(state)
             steps += 1
@@ -246,14 +303,38 @@ class NativeAgentGraph:
             last = state["messages"][-1]
             tool_calls = getattr(last, "tool_calls", []) or []
             if not tool_calls:
+                finish = last_finish_reason()
+                if finish in ("refusal", "content_filter"):
+                    self.diagnostics.terminal_reason = TerminalReason.PROVIDER_REFUSAL
+                    self.diagnostics.provider_refusal_reason = finish
+                else:
+                    self.diagnostics.terminal_reason = TerminalReason.COMPLETED
+                state["terminal_reason"] = self.diagnostics.terminal_reason.value
                 break
             if max_tool_calls is not None and tool_calls_total >= max_tool_calls:
                 logger.info("agent loop stopped: reached max_tool_calls=%d", max_tool_calls)
+                self.diagnostics.terminal_reason = TerminalReason.MAX_TOOL_CALLS
+                state["terminal_reason"] = self.diagnostics.terminal_reason.value
                 break
             tool_calls_total += len(tool_calls)
-            tool_events, paused = await self._arun_tool_calls(
-                state, tool_calls, resume_decision=Ellipsis
-            )
+            try:
+                tool_events, paused = await self._arun_tool_calls(
+                    state, tool_calls, resume_decision=Ellipsis
+                )
+            except FailLoopDetectedError as exc:
+                logger.warning("Aborting run on fail loop: %s", exc)
+                self.diagnostics.terminal_reason = TerminalReason.FAIL_LOOP
+                state["terminal_reason"] = self.diagnostics.terminal_reason.value
+                state["loop_error"] = str(exc)
+                yield dict(state)
+                break
+            except PollLoopDetectedError as exc:
+                logger.warning("Aborting run on poll loop: %s", exc)
+                self.diagnostics.terminal_reason = TerminalReason.POLL_LOOP
+                state["terminal_reason"] = self.diagnostics.terminal_reason.value
+                state["loop_error"] = str(exc)
+                yield dict(state)
+                break
             for event in tool_events:
                 yield event
             if paused:
@@ -279,6 +360,9 @@ class NativeAgentGraph:
                     logger.debug("Context summarization failed", exc_info=True)
 
         sys_prompt = self.system_prompt_fn(state)
+        deferred_block = self.deferred_mcp.render_deferred_block()
+        if deferred_block:
+            sys_prompt = f"{sys_prompt}\n\n{deferred_block}"
         # Coerce the runtime's internal message model (AIMessage/ToolMessage/
         # HumanMessage/dict) into genai ChatMessage objects, pulling the system
         # prompt out into the `system=` string. Assistant turns carry their
@@ -287,16 +371,86 @@ class NativeAgentGraph:
         system, chat_messages = _coerce_chat_messages(messages)
         system = "\n\n".join(part for part in (sys_prompt, system) if part) or sys_prompt
 
+        active_tools = [
+            t for t in self.native_tools if self.deferred_mcp.is_unlocked(t.name)
+        ]
+        if os.environ.get("CLEARWING_TOOL_RAG") in ("1", "true", "yes") and active_tools:
+            query_text = ""
+            for msg in reversed(messages):
+                c = getattr(msg, "content", None)
+                if isinstance(c, str) and c.strip():
+                    query_text = c
+                    break
+            active_tools = self.tool_rag.project(
+                active_tools,
+                query_text,
+                key_fn=lambda t: ToolEntry(
+                    name=t.name,
+                    description=getattr(t, "description", "") or "",
+                    param_names=tuple(
+                        (getattr(t, "args_schema", None) or {}).get("properties", {}).keys()
+                    )
+                    if isinstance(getattr(t, "args_schema", None), dict)
+                    else (),
+                ),
+            )
+
         provider_name = getattr(self.llm, "provider_name", None)
         response = await self.llm.achat_stream(
             messages=chat_messages,
             system=system,
-            tools=self.native_tools or None,
+            tools=active_tools or None,
             on_text_delta=self.on_text_delta,
         )
         usage = response.usage
         input_tokens = (usage.prompt_tokens or 0) if usage else 0
         output_tokens = (usage.completion_tokens or 0) if usage else 0
+        if self.context_telemetry is not None:
+            try:
+                details = getattr(usage, "prompt_tokens_details", None) if usage else None
+                cached = (getattr(details, "cached_tokens", 0) or 0) if details else 0
+                sys_bytes = len((system or "").encode("utf-8"))
+                tools_bytes = sum(
+                    len((t.name + (getattr(t, "description", "") or "")).encode("utf-8"))
+                    for t in active_tools
+                )
+                user_bytes = 0
+                asst_bytes = 0
+                tool_res_bytes = 0
+                last_bytes = 0
+                for m in messages:
+                    mc = getattr(m, "content", "")
+                    b = len(mc.encode("utf-8")) if isinstance(mc, str) else 0
+                    last_bytes = b
+                    if isinstance(m, ToolMessage):
+                        tool_res_bytes += b
+                        user_bytes += b
+                    elif isinstance(m, AIMessage):
+                        asst_bytes += b
+                    else:
+                        user_bytes += b
+                self.context_telemetry.record(
+                    ContextSizingRow(
+                        session_id=str(state.get("session_id") or "default"),
+                        lane="pentest",
+                        model=self.model_name,
+                        system_static_bytes=sys_bytes,
+                        system_dynamic_bytes=0,
+                        tool_count=len(active_tools),
+                        tools_bytes=tools_bytes,
+                        message_count=len(messages),
+                        messages_user_bytes=user_bytes,
+                        messages_assistant_bytes=asst_bytes,
+                        messages_other_bytes=0,
+                        tool_result_bytes=tool_res_bytes,
+                        last_message_bytes=last_bytes,
+                        input_tokens=input_tokens,
+                        cache_read_tokens=cached,
+                        cache_write_tokens=0,
+                    )
+                )
+            except Exception:
+                logger.debug("Context telemetry record failed", exc_info=True)
         assistant_text = response_text(response)
         # tool_calls are raw genai ToolCall objects (.call_id/.fn_name/
         # .fn_arguments). Store them on the AIMessage so the next turn's
@@ -372,16 +526,38 @@ class NativeAgentGraph:
             if self.output_guardrail and tool_name in self.output_guardrail_tool_names:
                 command = tool_args.get("command", "")
                 result = self.output_guardrail.check_command(command)
-                if not result.passed and self.event_bus:
-                    self.event_bus.emit_message(f"Guardrail blocked: {result.reason}", "warning")
+                if not result.passed:
+                    if self.event_bus:
+                        self.event_bus.emit_message(f"Guardrail blocked: {result.reason}", "warning")
+                    if getattr(result, "severity", None) == "block":
+                        blocked_msg = format_platform_block(
+                            result.reason,
+                            "Do not attempt to bypass or re-encode this command; adjust scope or request operator approval.",
+                        )
+                        result_messages.append(
+                            ToolMessage(
+                                content=blocked_msg,
+                                name=tool_name,
+                                tool_call_id=tool_call_id,
+                            )
+                        )
+                        continue
 
             tool = self.tools.get(tool_name)
+            tool_is_error = False
+            self.diagnostics.start_tool(
+                str(tool_call_id or ""),
+                tool_name,
+                json.dumps(tool_args, default=str)[:200],
+            )
             if tool is None:
                 content = json.dumps({"error": f"unknown tool: {tool_name}"})
+                tool_is_error = True
             else:
                 try:
                     content = await self._ainvoke_tool(tool, tool_args, resume_decision)
                 except InterruptRequest as exc:
+                    self.diagnostics.finish_tool()
                     if result_messages:  # preserve earlier parallel tool_results so their tool_use blocks aren't orphaned in history
                         state.setdefault("messages", []).extend(result_messages)
                         events.append(dict(state))
@@ -392,23 +568,51 @@ class NativeAgentGraph:
                     return events, True
                 except Exception as exc:
                     content = json.dumps({"error": str(exc)})
+                    tool_is_error = True
+            self.diagnostics.finish_tool()
 
             if not isinstance(content, str):
                 content = json.dumps(content)
 
-            # Cap the copy that enters the model conversation so a single huge
+            if tool_name == "load_skills" and not tool_is_error:
+                skill_arg = tool_args.get("skill_names") or tool_args.get("skills")
+                if isinstance(skill_arg, str):
+                    self.deferred_mcp.unlock_skill(skill_arg)
+                elif isinstance(skill_arg, list):
+                    for sname in skill_arg:
+                        if isinstance(sname, str):
+                            self.deferred_mcp.unlock_skill(sname)
+
+            attribution = classify_tool_outcome(tool_name, content, is_error=tool_is_error)
+            state["last_tool_attribution"] = attribution.category.value
+            self.fail_loop_detector.record(
+                tool_name,
+                tool_args,
+                content,
+                is_error=tool_is_error or attribution.category.value == "error",
+            )
+            self.poll_loop_detector.record(tool_name, tool_args, content)
+
+            # Cap / spill the copy that enters the model conversation so a single huge
             # tool result (a full port scan, HTTP body, or shell dump) cannot
             # blow past the model context window before the summarizer can
             # compact older turns. Flag detection / parsing below keep the full
             # `content`.
             _MAX_TOOL_RESULT_CHARS = 24000
             convo_content = content
-            if len(convo_content) > _MAX_TOOL_RESULT_CHARS:
+            if self.spiller is not None and len(convo_content.encode("utf-8")) > _MAX_TOOL_RESULT_CHARS:
+                spill_res = self.spiller.maybe_spill(
+                    tool_name, str(tool_call_id or index), convo_content
+                )
+                convo_content = spill_res.content
+            elif len(convo_content) > _MAX_TOOL_RESULT_CHARS:
                 convo_content = (
                     convo_content[:_MAX_TOOL_RESULT_CHARS]
                     + f"\n\n[... tool result truncated: {len(content)} chars total, "
                     f"showing first {_MAX_TOOL_RESULT_CHARS} ...]"
                 )
+            if DataEnvelope.is_enabled():
+                convo_content = DataEnvelope.wrap(convo_content, field=f"tool:{tool_name}")
 
             message = ToolMessage(
                 content=convo_content,

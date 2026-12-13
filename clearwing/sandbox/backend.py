@@ -18,7 +18,7 @@ from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import asdict, dataclass, field
 from types import ModuleType
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from .container import ExecResult, SandboxConfig, SandboxContainer
 from .image_prestage import DEFAULT_BASE_IMAGE_TAGS
@@ -136,6 +136,28 @@ class SandboxBackend(Protocol):
     def release_environment(self, environment_ref: str) -> None: ...
 
 
+def hardening_dockerfile_snippet() -> str:
+    """Return a Dockerfile hardening layer for isolated worker images.
+
+    Precompiles the Python standard library into read-only
+    ``/usr/local/lib/clearwing-pycache``, sets Python runtime hardening
+    environment variables, and strips setuid/setgid bits across the root
+    filesystem.
+    """
+    return "\n".join(
+        [
+            "RUN mkdir -p /usr/local/lib/clearwing-pycache \\",
+            "    && (PYTHONPYCACHEPREFIX=/usr/local/lib/clearwing-pycache "
+            "python3 -m compileall -q /usr/lib/python* /usr/local/lib/python* 2>/dev/null "
+            "|| true) \\",
+            "    && chmod -R a=rX /usr/local/lib/clearwing-pycache \\",
+            "    && (find / -xdev -perm /6000 -type f -exec chmod a-s {} + || true)",
+            "ENV PYTHONPYCACHEPREFIX=/usr/local/lib/clearwing-pycache "
+            "PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1",
+        ]
+    )
+
+
 # These implementation details belong to the zero-configuration Docker
 # adapter. They never appear in SandboxEnvironmentSpec or on the RPC wire.
 # The logical-profile → base-tag mapping is owned by image_prestage (the single
@@ -211,7 +233,7 @@ class DockerSandboxBackend:
         # and the adapter honors that exact name instead of assuming "runsc".
         self._enhanced_runtime = enhanced_runtime or "runsc"
 
-    def _client(self):
+    def _client(self) -> Any:
         if self._client_factory is not None:
             return self._client_factory()
         from .dind import get_docker_client
