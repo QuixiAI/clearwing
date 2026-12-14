@@ -33,10 +33,19 @@ def add_parser(subparsers):
         "--goal", action="append", dest="goals", help="Goal for the operator (can be repeated)"
     )
     parser.add_argument(
-        "--mission", default="IronRainDemo", help="Mission plan to load (default: IronRainDemo)"
+        "--mission",
+        default=None,
+        help="Optional mission skill to load (defaults to IronRainDemo only when no --goal is given)",
     )
     parser.add_argument(
-        "--model", default="claude-sonnet-4-6", help="LLM model name (default: claude-sonnet-4-6)"
+        "--model",
+        default=None,
+        help="LLM model name (defaults to configured provider model)",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit final result as JSON instead of Rich panels",
     )
     parser.add_argument(
         "--operator-model",
@@ -95,9 +104,23 @@ def handle(cli, args):
         args._command_parser.error("the following arguments are required: --target")
 
     from ...agent.operator import OperatorAgent, OperatorConfig
+    from ...providers import resolve_llm_endpoint
 
-    goals = args.goals or []
-    if not goals and args.mission == "IronRainDemo":
+    endpoint = resolve_llm_endpoint(
+        cli_model=getattr(args, "model", None),
+        cli_base_url=getattr(args, "base_url", None),
+        cli_api_key=getattr(args, "api_key", None),
+        config_provider=cli.config.get_provider_section(),
+    )
+    resolved_model = args.model or endpoint.model
+    resolved_base_url = getattr(args, "base_url", None) or endpoint.base_url
+    resolved_api_key = getattr(args, "api_key", None) or endpoint.api_key
+
+    goals = list(args.goals or [])
+    mission = args.mission
+    if not goals and mission is None:
+        mission = "IronRainDemo"
+    if not goals and mission == "IronRainDemo":
         goals = [
             "Execute the 'IronRainDemo' mission protocol.",
             "Perform full recon on the target.",
@@ -106,7 +129,11 @@ def handle(cli, args):
             "Generate a final Mission After Action Report (AAR).",
         ]
 
+    emit_json = bool(getattr(args, "json", False))
+
     def on_message(role: str, content: str) -> None:
+        if emit_json:
+            return
         style = {"agent": "cyan", "operator": "green", "approval": "yellow"}.get(role, "white")
         label = role.capitalize()
         display_content = content[:2000] + ("..." if len(content) > 2000 else "")
@@ -119,6 +146,8 @@ def handle(cli, args):
         )
 
     def on_escalate(question: str) -> str:
+        if emit_json:
+            return ""
         cli.console.print(
             Panel(
                 question,
@@ -131,13 +160,16 @@ def handle(cli, args):
         except (EOFError, KeyboardInterrupt):
             return ""
 
+    if mission:
+        goals.insert(0, f"LOAD_SKILL: {mission}")
+
     config = OperatorConfig(
         goals=goals,
         target=args.target,
-        model=args.model,
+        model=resolved_model,
         operator_model=args.operator_model or "",
-        base_url=getattr(args, "base_url", None),
-        api_key=getattr(args, "api_key", None),
+        base_url=resolved_base_url,
+        api_key=resolved_api_key,
         max_turns=args.max_turns,
         timeout_minutes=args.timeout,
         cost_limit=args.cost_limit or 0.0,
@@ -148,26 +180,38 @@ def handle(cli, args):
         on_escalate=on_escalate,
     )
 
-    cli.console.print(
-        Panel.fit(
-            "[bold cyan]Clearwing Operator Agent[/bold cyan]\n"
-            f"Target: {args.target}\n"
-            f"Mission: {args.mission}\n"
-            f"Model: {args.model}\n"
-            f"Goals:\n" + "\n".join(f"  {i + 1}. {g}" for i, g in enumerate(goals))
+    if not emit_json:
+        cli.console.print(
+            Panel.fit(
+                "[bold cyan]Clearwing Operator Agent[/bold cyan]\n"
+                f"Target: {args.target}\n"
+                f"Mission: {mission or '(none)'}\n"
+                f"Model: {resolved_model}\n"
+                f"Goals:\n" + "\n".join(f"  {i + 1}. {g}" for i, g in enumerate(goals))
+            )
         )
-    )
-
-    if args.mission:
-        goals.insert(0, f"LOAD_SKILL: {args.mission}")
 
     operator = OperatorAgent(config)
     try:
         result = operator.run()
     except KeyboardInterrupt:
-        cli.console.print("\n[yellow]Operator interrupted.[/yellow]")
+        if not emit_json:
+            cli.console.print("\n[yellow]Operator interrupted.[/yellow]")
         sys.exit(1)
 
+    if emit_json:
+        import json
+        from dataclasses import asdict
+
+        cli.console.file.write(json.dumps(asdict(result), indent=2, default=str) + "\n")
+        sys.exit(_exit_code_for_result(result))
+
+    _print_operator_summary(cli, result)
+    sys.exit(_exit_code_for_result(result))
+
+
+def _print_operator_summary(cli, result) -> None:
+    """Render human-readable operator summary to the console."""
     status_style = {
         "completed": "green",
         "escalated": "yellow",
@@ -202,8 +246,10 @@ def handle(cli, args):
     if result.error:
         cli.console.print(f"\n[red]Error: {result.error}[/red]")
 
+
+def _exit_code_for_result(result) -> int:
     has_critical = any(f.get("severity") in ("critical", "high") for f in result.findings)
-    sys.exit(2 if has_critical else (1 if result.status != "completed" else 0))
+    return 2 if has_critical else (1 if result.status != "completed" else 0)
 
 
 def _handle_machine(descriptor: int) -> int:

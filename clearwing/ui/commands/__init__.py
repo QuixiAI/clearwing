@@ -22,6 +22,7 @@ from . import (
     scan,
     sessions,
     setup,
+    skill_audit,
     sourcehunt,
     tool,
     visualize,
@@ -53,5 +54,6 @@ ALL_COMMANDS = [
     campaign,
     bench,
     eval,
+    skill_audit,
     visualize,
 ]

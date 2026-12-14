@@ -34,9 +34,10 @@ from clearwing.providers.binding import AgentLimits
 from clearwing.safety.audit import AuditLogger
 from clearwing.safety.guardrails import InputGuardrail, OutputGuardrail
 from clearwing.safety.guardrails.attribution import classify_tool_outcome
-from clearwing.safety.guardrails.envelope import DataEnvelope
+from clearwing.safety.guardrails.envelope import DataEnvelope, record_quarantine_entry
 from clearwing.safety.guardrails.framing import format_platform_block
 
+from .claude4_compat import adapt_prompt_for_model
 from .diagnostics import RunDiagnostics, TerminalReason
 from .loop_guards import (
     FailLoopDetectedError,
@@ -80,6 +81,72 @@ def _parse_tool_output(content: str) -> Any:
             return content
 
 
+def _sanitize_tool_call_id(raw_id: Any) -> str:
+    """Synthesize a deterministic-format call ID when gateways omit streaming IDs."""
+    if isinstance(raw_id, str) and raw_id.strip():
+        return raw_id.strip()
+    import uuid
+
+    return f"call_{uuid.uuid4().hex[:24]}"
+
+
+def _coerce_tool_args(raw_args: Any) -> dict[str, Any]:
+    """Coerce nullish strings and stringified JSON payloads from OpenAI-compat gateways."""
+    if isinstance(raw_args, str):
+        try:
+            parsed = json.loads(raw_args)
+            if isinstance(parsed, dict):
+                raw_args = parsed
+        except Exception:
+            return {}
+    if not isinstance(raw_args, dict):
+        return {}
+    cleaned: dict[str, Any] = {}
+    for k, v in raw_args.items():
+        if isinstance(v, str):
+            stripped = v.strip()
+            if stripped.lower() in ("null", "undefined"):
+                cleaned[k] = None
+                continue
+            if (stripped.startswith("{") and stripped.endswith("}")) or (
+                stripped.startswith("[") and stripped.endswith("]")
+            ):
+                try:
+                    cleaned[k] = json.loads(stripped)
+                    continue
+                except Exception:
+                    pass
+        cleaned[k] = v
+    return cleaned
+
+
+def _edit_distance(a: str, b: str) -> int:
+    if len(a) < len(b):
+        return _edit_distance(b, a)
+    if not b:
+        return len(a)
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, start=1):
+        curr = [i]
+        for j, cb in enumerate(b, start=1):
+            curr.append(min(curr[j - 1] + 1, prev[j] + 1, prev[j - 1] + (0 if ca == cb else 1)))
+        prev = curr
+    return prev[-1]
+
+
+def _fuzzy_resolve_tool_name(name: str, known_names: set[str] | Any) -> str | None:
+    """Recover minor hallucinated tool names within edit distance <= 2."""
+    if not name or len(name) < 4:
+        return None
+    best: tuple[int, str] | None = None
+    low = name.lower()
+    for candidate in known_names:
+        dist = _edit_distance(low, candidate.lower())
+        if dist <= 2 and (best is None or dist < best[0]):
+            best = (dist, candidate)
+    return best[1] if best is not None else None
+
+
 class ToolCallDict(TypedDict, total=False):
     """Legacy LangChain-style tool-call shape.
 
@@ -96,6 +163,8 @@ class ToolCallDict(TypedDict, total=False):
 @dataclass(slots=True)
 class Command:
     resume: bool
+    redirect_args: dict[str, Any] | None = None
+    reason: str = ""
 
 
 @dataclass(slots=True)
@@ -224,6 +293,10 @@ class NativeAgentGraph:
                 logger.warning("Failed to initialize AuditLogger", exc_info=True)
 
         self.knowledge_graph = None
+        self.run_budget: Any = None
+        self.wrapup_controller: Any = None
+        self.intercept_engine: Any = None
+        self.pending_system_reminders: list[str] = []
         if enable_knowledge_graph and capabilities.has("knowledge"):
             try:
                 from clearwing.core.config import clearwing_home
@@ -240,7 +313,12 @@ class NativeAgentGraph:
         del stream_mode
         thread_id = self._thread_id(config)
         if isinstance(input_data, Command):
-            async for event in self._aresume(thread_id, input_data.resume):
+            async for event in self._aresume(
+                thread_id,
+                input_data.resume,
+                redirect_args=input_data.redirect_args,
+                reason=input_data.reason,
+            ):
                 yield event
             return
 
@@ -268,14 +346,25 @@ class NativeAgentGraph:
             tasks=[GraphTask(interrupts=[GraphInterrupt(value=pending.prompt)])],
         )
 
-    async def _aresume(self, thread_id: str, approved: bool):
+    async def _aresume(
+        self,
+        thread_id: str,
+        approved: bool,
+        *,
+        redirect_args: dict[str, Any] | None = None,
+        reason: str = "",
+    ):
         pending = self._pending.get(thread_id)
         if pending is None:
             return
         self._pending[thread_id] = None
         state = self._get_or_create_state(thread_id)
         tool_events, paused = await self._arun_tool_calls(
-            state, pending.tool_calls, resume_decision=approved
+            state,
+            pending.tool_calls,
+            resume_decision=approved,
+            redirect_args=redirect_args,
+            deny_reason=reason,
         )
         for event in tool_events:
             yield event
@@ -291,14 +380,39 @@ class NativeAgentGraph:
         max_tool_calls = limits.max_tool_calls if limits else None
         steps = 0
         tool_calls_total = 0
+        wrapup_synthesized = False
         while True:
-            if max_steps is not None and steps >= max_steps:
-                logger.info("agent loop stopped: reached max_steps=%d", max_steps)
+            budget_wrapup = bool(
+                self.run_budget is not None and self.run_budget.in_wrapup_reserve()
+            )
+            at_step_limit = max_steps is not None and steps >= max_steps
+            if at_step_limit or budget_wrapup:
+                if not wrapup_synthesized:
+                    wrapup_synthesized = True
+                    state["_force_wrapup_no_tools"] = True
+                    assistant_event = await self._aassistant_step(state)
+                    state.pop("_force_wrapup_no_tools", None)
+                    steps += 1
+                    yield assistant_event
+                logger.info("agent loop stopped: graceful wrap-up at step=%d", steps)
                 self.diagnostics.terminal_reason = TerminalReason.MAX_STEPS
                 state["terminal_reason"] = self.diagnostics.terminal_reason.value
                 break
+            if (
+                max_steps is not None
+                and max_steps >= 5
+                and steps == int(max_steps * 0.8)
+                and not state.get("_budget_warned")
+            ):
+                state["_budget_warned"] = True
+                self.pending_system_reminders.append(
+                    f"[step budget] You have used {steps}/{max_steps} steps (80%). "
+                    "Begin wrapping up and synthesizing verified findings."
+                )
             assistant_event = await self._aassistant_step(state)
             steps += 1
+            if self.run_budget is not None:
+                self.run_budget.record_usage(turns=1)
             yield assistant_event
             last = state["messages"][-1]
             tool_calls = getattr(last, "tool_calls", []) or []
@@ -357,12 +471,17 @@ class NativeAgentGraph:
                 try:
                     messages = await self.context_summarizer.summarize(messages, self.llm)
                 except Exception:
-                    logger.debug("Context summarization failed", exc_info=True)
+                    logger.warning("compact.summarization_skipped: continuing with original context", exc_info=True)
 
         sys_prompt = self.system_prompt_fn(state)
         deferred_block = self.deferred_mcp.render_deferred_block()
         if deferred_block:
             sys_prompt = f"{sys_prompt}\n\n{deferred_block}"
+        if self.pending_system_reminders:
+            reminders = "\n".join(self.pending_system_reminders)
+            self.pending_system_reminders.clear()
+            sys_prompt = f"{sys_prompt}\n\n<system-reminder>\n{reminders}\n</system-reminder>"
+        sys_prompt = adapt_prompt_for_model(sys_prompt, self.model_name)
         # Coerce the runtime's internal message model (AIMessage/ToolMessage/
         # HumanMessage/dict) into genai ChatMessage objects, pulling the system
         # prompt out into the `system=` string. Assistant turns carry their
@@ -371,9 +490,21 @@ class NativeAgentGraph:
         system, chat_messages = _coerce_chat_messages(messages)
         system = "\n\n".join(part for part in (sys_prompt, system) if part) or sys_prompt
 
-        active_tools = [
-            t for t in self.native_tools if self.deferred_mcp.is_unlocked(t.name)
-        ]
+        if state.get("_force_wrapup_no_tools"):
+            active_tools = (
+                self.wrapup_controller.filter_tools(self.native_tools, name_getter=lambda t: t.name)
+                if self.wrapup_controller is not None
+                else []
+            )
+            system = (
+                f"{system}\n\n<system-reminder>Step/budget limit reached. "
+                "Tools are disabled for this final turn; synthesize all verified findings now."
+                "</system-reminder>"
+            )
+        else:
+            active_tools = [
+                t for t in self.native_tools if self.deferred_mcp.is_unlocked(t.name)
+            ]
         if os.environ.get("CLEARWING_TOOL_RAG") in ("1", "true", "yes") and active_tools:
             query_text = ""
             for msg in reversed(messages):
@@ -508,6 +639,8 @@ class NativeAgentGraph:
         tool_calls: list[Any],
         *,
         resume_decision: object,
+        redirect_args: dict[str, Any] | None = None,
+        deny_reason: str = "",
     ) -> tuple[list[dict[str, Any]], bool]:
         events: list[dict[str, Any]] = []
         result_messages: list[BaseMessage] = []
@@ -516,20 +649,20 @@ class NativeAgentGraph:
         for index, tool_call in enumerate(tool_calls):
             # tool_call is a genai ToolCall: .call_id / .fn_name / .fn_arguments
             tool_name = str(getattr(tool_call, "fn_name", "") or "")
-            tool_call_id = getattr(tool_call, "call_id", None)
-            tool_args = getattr(tool_call, "fn_arguments", None)
-            if not isinstance(tool_args, dict):
-                tool_args = {}
+            tool_call_id = _sanitize_tool_call_id(getattr(tool_call, "call_id", None))
+            tool_args = _coerce_tool_args(getattr(tool_call, "fn_arguments", None))
+            if index == 0 and redirect_args is not None and isinstance(redirect_args, dict):
+                tool_args = dict(redirect_args)
             if self.event_bus:
                 self.event_bus.emit(EventType.TOOL_START, {"tool": tool_name, "args": tool_args})
 
             if self.output_guardrail and tool_name in self.output_guardrail_tool_names:
-                command = tool_args.get("command", "")
+                command = str(tool_args.get("command", ""))
                 result = self.output_guardrail.check_command(command)
                 if not result.passed:
                     if self.event_bus:
                         self.event_bus.emit_message(f"Guardrail blocked: {result.reason}", "warning")
-                    if getattr(result, "severity", None) == "block":
+                    if getattr(result, "severity", None) in ("block", "critical"):
                         blocked_msg = format_platform_block(
                             result.reason,
                             "Do not attempt to bypass or re-encode this command; adjust scope or request operator approval.",
@@ -543,7 +676,48 @@ class NativeAgentGraph:
                         )
                         continue
 
+            if self.intercept_engine is not None and resume_decision is Ellipsis:
+                decision = self.intercept_engine.evaluate(tool_name, tool_args)
+                action_val = getattr(decision.action, "value", str(decision.action)).lower()
+                if action_val == "deny":
+                    blocked_msg = format_platform_block(
+                        decision.reason,
+                        "Action denied by intercept policy. Adjust scope or choose a permitted method.",
+                    )
+                    result_messages.append(
+                        ToolMessage(content=blocked_msg, name=tool_name, tool_call_id=tool_call_id)
+                    )
+                    continue
+                if action_val == "ask":
+                    if result_messages:
+                        state.setdefault("messages", []).extend(result_messages)
+                        events.append(dict(state))
+                    self._pending[self._find_thread_id_for_state(state)] = _PendingToolResume(
+                        tool_calls=tool_calls[index:],
+                        prompt=f"Intercept policy requires approval for {tool_name}: {decision.reason}",
+                    )
+                    return events, True
+
+            if index == 0 and resume_decision is False and deny_reason:
+                result_messages.append(
+                    ToolMessage(
+                        content=format_platform_block(
+                            f"Operator denied {tool_name}: {deny_reason}",
+                            "Adjust your approach according to the operator's feedback.",
+                        ),
+                        name=tool_name,
+                        tool_call_id=tool_call_id,
+                    )
+                )
+                continue
+
             tool = self.tools.get(tool_name)
+            if tool is None:
+                recovered = _fuzzy_resolve_tool_name(tool_name, self.tools.keys())
+                if recovered is not None:
+                    logger.info("Recovered hallucinated tool name %r -> %r", tool_name, recovered)
+                    tool_name = recovered
+                    tool = self.tools.get(tool_name)
             tool_is_error = False
             self.diagnostics.start_tool(
                 str(tool_call_id or ""),
@@ -623,8 +797,22 @@ class NativeAgentGraph:
 
             if self.input_guardrail and tool_name in self.input_guardrail_tool_names:
                 gr = self.input_guardrail.check(content)
-                if not gr.passed and self.event_bus:
-                    self.event_bus.emit_message(f"Input guardrail warning: {gr.reason}", "warning")
+                if not gr.passed:
+                    if self.event_bus:
+                        self.event_bus.emit_message(f"Input guardrail warning: {gr.reason}", "warning")
+                    try:
+                        from clearwing.core.config import clearwing_home
+
+                        record_quarantine_entry(
+                            clearwing_home() / "audit" / "untrusted-quarantine.jsonl",
+                            tool_name=tool_name,
+                            tool_call_id=str(tool_call_id or ""),
+                            risk=getattr(gr, "severity", "high"),
+                            reason=gr.reason,
+                            preview=content[:500],
+                        )
+                    except Exception:
+                        logger.debug("Failed to record quarantine entry", exc_info=True)
 
             if self.episodic_memory:
                 target = state.get("target") or "unknown"

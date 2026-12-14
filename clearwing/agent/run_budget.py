@@ -13,6 +13,7 @@ class RunBudget:
     DEFAULT_WORKER_TURNS: int = 10
     MIN_WRAPUP_TOKENS: int = 20_000
     WRAPUP_FRACTION: float = 0.05
+    SUBAGENT_CUTOFF: float = 0.90
     WRAPUP_TURNS: int = 2
 
     def __init__(
@@ -186,6 +187,8 @@ class RunBudget:
             if avail_turns < est_turns:
                 return False
         if self._usd_bounded:
+            if self.used_usd >= (self.max_usd * self.SUBAGENT_CUTOFF):
+                return False
             avail_usd = (self.max_usd - self.used_usd) - (self.max_usd * self.WRAPUP_FRACTION)
             if avail_usd <= 0.0:
                 return False

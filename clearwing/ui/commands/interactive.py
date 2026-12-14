@@ -23,7 +23,9 @@ logger = logging.getLogger(__name__)
 def add_parser(subparsers):
     parser = subparsers.add_parser("interactive", help="Start interactive AI agent")
     parser.add_argument(
-        "--model", default="claude-sonnet-4-6", help="LLM model name (default: claude-sonnet-4-6)"
+        "--model",
+        default=None,
+        help="LLM model name (defaults to configured provider model)",
     )
     parser.add_argument("--target", help="Initial target IP address")
     parser.add_argument("--resume", metavar="SESSION_ID", help="Resume a previous session by ID")
@@ -47,9 +49,29 @@ def add_parser(subparsers):
     return parser
 
 
+def _resolve_endpoint(cli, args):
+    """Resolve effective LLM endpoint from CLI flags, env vars, OAuth, and config.yaml."""
+    from clearwing.providers import resolve_llm_endpoint
+
+    return resolve_llm_endpoint(
+        cli_model=getattr(args, "model", None),
+        cli_base_url=getattr(args, "base_url", None),
+        cli_api_key=getattr(args, "api_key", None),
+        config_provider=cli.config.get_provider_section(),
+    )
+
+
 def handle(cli, args):
     """Run the interactive AI agent loop."""
-    if not _preflight_check(cli, args):
+    endpoint = _resolve_endpoint(cli, args)
+    if not getattr(args, "model", None):
+        args.model = endpoint.model
+    if not getattr(args, "base_url", None) and endpoint.base_url:
+        args.base_url = endpoint.base_url
+    if not getattr(args, "api_key", None) and endpoint.api_key:
+        args.api_key = endpoint.api_key
+
+    if not _preflight_check(cli, args, endpoint=endpoint):
         return
 
     # Set up cost limit
@@ -83,26 +105,22 @@ def handle(cli, args):
     _run_interactive_legacy(cli, args, session)
 
 
-def _preflight_check(cli, args) -> bool:
-    """Fast checks before agent starts."""
+def _preflight_check(cli, args, *, endpoint=None) -> bool:
+    """Fast checks before agent starts using unified provider resolution."""
     errors = []
+    if endpoint is None:
+        endpoint = _resolve_endpoint(cli, args)
 
-    # Any of these sources is enough to build an LLM:
-    #   CLI flags (--base-url / --api-key)
-    #   CLEARWING_BASE_URL / CLEARWING_API_KEY env vars
-    #   ANTHROPIC_API_KEY env var (the pre-multi-provider default)
     has_cli_endpoint = bool(getattr(args, "base_url", None) or getattr(args, "api_key", None))
     has_clearwing_env = bool(
         os.environ.get("CLEARWING_BASE_URL") or os.environ.get("CLEARWING_API_KEY")
     )
-    has_anthropic_env = bool(os.environ.get("ANTHROPIC_API_KEY"))
-    if not (has_cli_endpoint or has_clearwing_env or has_anthropic_env):
+    has_credentials = bool(endpoint.api_key) or endpoint.source != "default"
+    if not has_credentials:
         errors.append(
-            "No LLM credentials found. Set ANTHROPIC_API_KEY for Anthropic direct, "
-            "or CLEARWING_BASE_URL + CLEARWING_API_KEY for an OpenAI-compatible endpoint "
-            "(OpenRouter, Ollama, LM Studio, vLLM, etc.), "
-            "or pass --base-url and --api-key on the command line. "
-            "See docs/providers.md for the full list of supported backends."
+            "No LLM credentials found. Run `clearwing setup` (supports OAuth & API keys), "
+            "set ANTHROPIC_API_KEY, set CLEARWING_BASE_URL + CLEARWING_API_KEY, "
+            "or pass --base-url and --api-key on the command line."
         )
 
     if args.target:
@@ -111,19 +129,23 @@ def _preflight_check(cli, args) -> bool:
         except socket.gaierror:
             errors.append(f"Target '{args.target}' is not a valid IP or resolvable hostname.")
 
-    # Skip the "valid model" warning when the user is pointing at a
-    # custom endpoint — we have no way to know what models OpenRouter /
-    # Ollama / LM Studio / vLLM serve.
-    if not has_cli_endpoint and not has_clearwing_env:
+    # Skip the "valid model" warning when pointing at a non-Anthropic endpoint.
+    if (
+        not has_cli_endpoint
+        and not has_clearwing_env
+        and endpoint.provider in ("anthropic", "anthropic_oauth")
+        and not endpoint.base_url
+    ):
         valid_models = [
             "claude-sonnet-4-6",
             "claude-opus-4-7",
             "claude-opus-4-6",
             "claude-haiku-4-5",
         ]
-        if args.model not in valid_models:
+        model_name = getattr(args, "model", None) or endpoint.model
+        if model_name not in valid_models:
             cli.console.print(
-                f"[yellow]Warning: Model '{args.model}' is not a recognized Anthropic "
+                f"[yellow]Warning: Model '{model_name}' is not a recognized Anthropic "
                 f"model. Known models: {', '.join(valid_models)}[/yellow]"
             )
 
@@ -141,6 +163,7 @@ def _run_tui(cli, args, session=None):
         target=args.target,
         model=args.model,
         session_id=session_id,
+        session=session,
         base_url=getattr(args, "base_url", None),
         api_key=getattr(args, "api_key", None),
     )
@@ -149,6 +172,7 @@ def _run_tui(cli, args, session=None):
     if session:
         try:
             session.status = "completed"
+            session.end_time = datetime.now()
             SessionStore().save(session)
         except Exception:
             logger.debug("Failed to save session on TUI exit", exc_info=True)

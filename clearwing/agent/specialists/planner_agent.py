@@ -6,6 +6,10 @@ from dataclasses import dataclass, field
 from clearwing.agent.graph import _create_llm
 
 
+class PlanRevisionConflict(RuntimeError):
+    """Raised when an OPPLAN mutation supplies a stale expected_revision."""
+
+
 @dataclass
 class Subtask:
     id: int
@@ -13,6 +17,9 @@ class Subtask:
     agent: str
     status: str = "pending"
     result: str | None = None
+    blocked_by: list[int] = field(default_factory=list)
+    any_of: list[list[int]] = field(default_factory=list)
+    required_fact_ids: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -20,26 +27,95 @@ class Plan:
     goal: str
     subtasks: list[Subtask] = field(default_factory=list)
     current_index: int = 0
+    plan_revision: int = 1
+    facts: dict[str, str] = field(default_factory=dict)
+
+    def assert_revision(self, expected_revision: int) -> None:
+        if expected_revision != self.plan_revision:
+            raise PlanRevisionConflict(
+                f"Stale plan_revision {expected_revision} != current {self.plan_revision}"
+            )
+
+    def add_fact(self, fact_id: str, statement: str, *, expected_revision: int | None = None) -> int:
+        if expected_revision is not None:
+            self.assert_revision(expected_revision)
+        self.facts[fact_id] = statement
+        self.plan_revision += 1
+        return self.plan_revision
+
+    def revoke_plan_fact(
+        self, fact_id: str, *, expected_revision: int | None = None
+    ) -> list[int]:
+        """Revoke an evidence fact and transitively block dependent subtasks."""
+        if expected_revision is not None:
+            self.assert_revision(expected_revision)
+        self.facts.pop(fact_id, None)
+        blocked_ids: set[int] = set()
+        for st in self.subtasks:
+            if fact_id in st.required_fact_ids and st.status in ("pending", "in_progress", "completed"):
+                st.status = "blocked"
+                blocked_ids.add(st.id)
+        # Transitively block downstream subtasks depending on newly blocked tasks
+        changed = True
+        while changed:
+            changed = False
+            for st in self.subtasks:
+                if st.id in blocked_ids or st.status in ("skipped", "cancelled"):
+                    continue
+                if any(dep in blocked_ids for dep in st.blocked_by):
+                    st.status = "blocked"
+                    blocked_ids.add(st.id)
+                    changed = True
+        self.plan_revision += 1
+        return sorted(blocked_ids)
+
+    def _dependencies_satisfied(self, st: Subtask) -> bool:
+        completed_ids = {t.id for t in self.subtasks if t.status == "completed"}
+        if any(dep not in completed_ids for dep in st.blocked_by):
+            return False
+        for group in st.any_of:
+            if group and not any(dep in completed_ids for dep in group):
+                return False
+        if any(fid not in self.facts for fid in st.required_fact_ids):
+            return False
+        return True
+
+    def next_actionable_tasks(self) -> list[Subtask]:
+        return [
+            st
+            for st in self.subtasks
+            if st.status == "pending" and self._dependencies_satisfied(st)
+        ]
 
     def next_task(self) -> Subtask | None:
-        for st in self.subtasks:
-            if st.status == "pending":
-                return st
-        return None
+        actionable = self.next_actionable_tasks()
+        return actionable[0] if actionable else None
 
-    def mark_complete(self, task_id: int, result: str = ""):
+    def mark_complete(
+        self, task_id: int, result: str = "", *, expected_revision: int | None = None
+    ) -> None:
+        if expected_revision is not None:
+            self.assert_revision(expected_revision)
         for st in self.subtasks:
             if st.id == task_id:
                 st.status = "completed"
                 st.result = result
+                self.plan_revision += 1
                 break
 
     def is_complete(self) -> bool:
         return all(st.status in ("completed", "skipped") for st in self.subtasks)
 
-    def summary(self) -> str:
-        lines = [f"Plan: {self.goal}"]
-        for st in self.subtasks:
+    def summary(self, *, max_rows: int = 40) -> str:
+        lines = [f"Plan (rev {self.plan_revision}): {self.goal}"]
+        active = [st for st in self.subtasks if st.status not in ("completed", "skipped", "cancelled")]
+        closed = [st for st in self.subtasks if st.status in ("completed", "skipped", "cancelled")]
+        if len(self.subtasks) > max_rows and closed:
+            lines.append(f"  [... {len(closed)} completed/closed subtasks collapsed ...]")
+            display = active[:max_rows]
+        else:
+            display = self.subtasks[:max_rows]
+        for st in display:
             marker = (
                 "\u2713"
                 if st.status == "completed"

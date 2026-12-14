@@ -17,7 +17,24 @@ class SkillLoader:
 
     BUILTIN_DIR: Path = Path(__file__).parent / "vulnerabilities"
     CRYPTO_DIR: Path = Path(__file__).parent / "crypto"
+    CATALOG_DIR: Path = Path(__file__).parent / "catalog"
     CUSTOM_DIR: Path | None = None
+
+    def get_index(self, *, embed_fn=None):
+        """Build a hybrid SQLite FTS5 + optional vector RRF SkillIndex across all roots."""
+        from .index import SkillIndex
+
+        if self.CUSTOM_DIR is None:
+            from clearwing.core.config import clearwing_home
+
+            self.CUSTOM_DIR = clearwing_home() / "skills" / "custom"
+        roots = [
+            ("builtin", self.BUILTIN_DIR),
+            ("crypto", self.CRYPTO_DIR),
+            ("catalog", self.CATALOG_DIR),
+            ("custom", self.CUSTOM_DIR),
+        ]
+        return SkillIndex(roots, embed_fn=embed_fn)
 
     # ------------------------------------------------------------------
     # Public API
@@ -46,6 +63,26 @@ class SkillLoader:
                         path=md_file,
                         description=description,
                         mcps=mcps,
+                    )
+                )
+        if self.CATALOG_DIR.is_dir():
+            from .index import parse_skill_frontmatter
+
+            seen = {s.name for s in skills}
+            for skill_file in sorted(self.CATALOG_DIR.rglob("SKILL.md")):
+                raw = skill_file.read_text(encoding="utf-8", errors="replace")
+                fm, _body = parse_skill_frontmatter(raw)
+                name = str(fm.get("name") or skill_file.parent.name).strip()
+                if name in seen:
+                    continue
+                seen.add(name)
+                desc = str(fm.get("description") or "").strip() or self._extract_description(skill_file)
+                skills.append(
+                    SkillInfo(
+                        name=name,
+                        path=skill_file,
+                        description=desc,
+                        mcps=self._extract_mcps(skill_file),
                     )
                 )
         return skills

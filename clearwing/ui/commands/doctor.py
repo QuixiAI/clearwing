@@ -109,6 +109,11 @@ def add_parser(subparsers):
         action="store_true",
         help="Emit machine-readable JSON instead of the rich table output",
     )
+    parser.add_argument(
+        "--deep",
+        action="store_true",
+        help="Run deep runtime probes (skills index, evidence store, DB migrations, safety isolation)",
+    )
     return parser
 
 
@@ -125,6 +130,8 @@ def handle(cli, args) -> None:
         _check_optional_extras(),
         _check_network(cli),
     ]
+    if getattr(args, "deep", False):
+        sections.append(_check_deep_runtime(cli))
 
     if args.json:
         _print_json(console, sections)
@@ -654,6 +661,98 @@ def _check_network(cli) -> DoctorSection:
                 status,
                 f"unreachable: {e}",
                 hint=hint,
+            )
+        )
+
+    return section
+
+
+# --- Section: Deep runtime checks (--deep) -------------------------------
+
+
+def _check_deep_runtime(cli) -> DoctorSection:
+    """Probe internal runtime subsystems: skills, evidence store, isolation, roles."""
+    section = DoctorSection("Deep runtime")
+
+    # 1. Skills catalog
+    try:
+        from clearwing.core.skills.loader import SkillLoader
+
+        skills = SkillLoader().list_skills()
+        if skills:
+            section.add(DoctorCheck("Skills catalog", STATUS_OK, f"{len(skills)} skills indexed"))
+        else:
+            section.add(
+                DoctorCheck(
+                    "Skills catalog",
+                    STATUS_WARN,
+                    "0 skills found",
+                    hint="Verify clearwing/core/skills/ is intact.",
+                )
+            )
+    except Exception as exc:
+        section.add(
+            DoctorCheck(
+                "Skills catalog",
+                STATUS_ERR,
+                f"Failed to load skills: {exc}",
+                hint="Check YAML frontmatter in ~/.clearwing/skills/custom/.",
+            )
+        )
+
+    # 2. Evidence store writability
+    try:
+        from clearwing.core.config import clearwing_home
+
+        ev_dir = clearwing_home() / "evidence"
+        ev_dir.mkdir(parents=True, exist_ok=True)
+        if os.access(ev_dir, os.W_OK):
+            section.add(DoctorCheck("Evidence store", STATUS_OK, f"writable ({ev_dir})"))
+        else:
+            section.add(
+                DoctorCheck(
+                    "Evidence store",
+                    STATUS_ERR,
+                    f"not writable ({ev_dir})",
+                    hint=f"chmod u+w {ev_dir}",
+                )
+            )
+    except Exception as exc:
+        section.add(DoctorCheck("Evidence store", STATUS_ERR, f"Probe failed: {exc}"))
+
+    # 3. Isolation self-test
+    try:
+        from clearwing.safety.isolation import run_isolation_self_test
+
+        probe = run_isolation_self_test(fail_closed=False)
+        if probe.passed:
+            section.add(DoctorCheck("Isolation self-test", STATUS_OK, "passed"))
+        else:
+            section.add(
+                DoctorCheck(
+                    "Isolation self-test",
+                    STATUS_WARN,
+                    f"degraded: {probe.reason}",
+                    hint="Review sandbox/filesystem isolation settings for multi-tenant deployments.",
+                )
+            )
+    except Exception as exc:
+        section.add(DoctorCheck("Isolation self-test", STATUS_WARN, f"Probe error: {exc}"))
+
+    # 4. Model role routing health
+    try:
+        from clearwing.providers import ProviderManager
+
+        pm = ProviderManager.from_config(cli.config.get_providers_config())
+        routes = pm.list_routes()
+        section.add(DoctorCheck("Role routing", STATUS_OK, f"{len(routes)} task routes configured"))
+    except Exception as exc:
+        section.add(
+            DoctorCheck(
+                "Role routing",
+                STATUS_WARN,
+                f"Could not resolve model routes: {exc}",
+                hint="Run `clearwing models` to inspect role assignments.",
             )
         )
 

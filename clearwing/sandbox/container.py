@@ -56,6 +56,7 @@ class SandboxConfig:
     cap_drop: list[str] = field(default_factory=lambda: ["ALL"])
     cap_add: list[str] = field(default_factory=lambda: ["SYS_PTRACE"])
     read_only_rootfs: bool = False
+    init: bool = True  # Use tini init process to reap zombies cleanly
     runtime: str | None = None
     labels: dict[str, str] = field(default_factory=lambda: {"managed-by": "clearwing"})
 
@@ -120,6 +121,8 @@ class SandboxContainer:
             "working_dir": self.config.working_dir,
         }
         kwargs["pids_limit"] = self.config.pids_limit
+        if self.config.init:
+            kwargs["init"] = True
         if self.config.security_opt:
             kwargs["security_opt"] = self.config.security_opt
         if self.config.cap_drop:

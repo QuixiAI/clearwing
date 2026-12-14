@@ -1,0 +1,42 @@
+rules:
+  - id: clearwing-no-shell-true-outside-sandbox
+    patterns:
+      - pattern: subprocess.$FUNC(..., shell=True, ...)
+    paths:
+      exclude:
+        - "clearwing/sandbox/**"
+        - "tests/**"
+    message: "Do not use subprocess(..., shell=True) outside clearwing/sandbox/."
+    languages: [python]
+    severity: ERROR
+
+  - id: clearwing-no-tls-verify-false
+    patterns:
+      - pattern: $FUNC(..., verify=False, ...)
+    paths:
+      exclude:
+        - "tests/**"
+    message: "Disabling TLS verification (verify=False) is forbidden in production code."
+    languages: [python]
+    severity: ERROR
+
+  - id: clearwing-no-bare-type-ignore
+    pattern-regex: "#\\s*type:\\s*ignore(?!\\[)"
+    paths:
+      exclude:
+        - "tests/**"
+    message: "Use scoped `# type: ignore[code]` instead of bare `# type: ignore`."
+    languages: [python]
+    severity: WARNING
+
+  - id: clearwing-no-weak-hash-for-security
+    patterns:
+      - pattern-either:
+          - pattern: hashlib.md5($X)
+          - pattern: hashlib.sha1($X)
+    paths:
+      exclude:
+        - "tests/**"
+    message: "Pass usedforsecurity=False when using MD5/SHA1 for non-cryptographic fingerprints."
+    languages: [python]
+    severity: WARNING

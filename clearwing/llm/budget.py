@@ -392,6 +392,37 @@ class SpendLedger:
             )
         return pricing
 
+    def validate_chain(
+        self,
+        models: list[tuple[str, str]],
+        *,
+        supports_output_limit: bool = True,
+    ) -> dict[str, ModelPricing]:
+        """Fail closed if any model in the primary+fallback chain is unpriced while enforcing.
+
+        Prevents silent budget bypass when a primary model fails over to a ``$0`` or
+        unpriced fallback route while a hard USD spend cap is active.
+        """
+        resolved: dict[str, ModelPricing] = {}
+        for model, provider in models:
+            pricing = self.validate_model(
+                model=model,
+                provider=provider,
+                supports_output_limit=supports_output_limit,
+            )
+            if (
+                self.enforcing
+                and pricing.input_per_million <= 0.0
+                and pricing.output_per_million <= 0.0
+                and pricing.source != "local_free"
+            ):
+                raise BudgetConfigurationError(
+                    f"Fallback/primary model {model!r} ({provider}) has $0 placeholder pricing "
+                    "while a monetary spend cap is active."
+                )
+            resolved[model] = pricing
+        return resolved
+
     def reserve_call(
         self,
         *,

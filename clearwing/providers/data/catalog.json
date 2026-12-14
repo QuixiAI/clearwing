@@ -1,0 +1,107 @@
+{
+  "schema_version": 1,
+  "models": [
+    {
+      "id": "claude-opus-4-7",
+      "provider": "anthropic",
+      "tier": "large",
+      "context_window": 200000,
+      "max_output_tokens": 64000,
+      "supports_function_calling": true,
+      "supports_prompt_caching": true,
+      "supports_reasoning": true,
+      "disabled_params": ["temperature", "top_p", "top_k"],
+      "pricing": {
+        "input_per_million": 15.0,
+        "output_per_million": 75.0,
+        "cache_read_per_million": 1.5,
+        "cache_write_per_million": 18.75,
+        "above_200k_input_per_million": 30.0
+      }
+    },
+    {
+      "id": "claude-sonnet-4-6",
+      "provider": "anthropic",
+      "tier": "mid",
+      "context_window": 200000,
+      "max_output_tokens": 64000,
+      "supports_function_calling": true,
+      "supports_prompt_caching": true,
+      "supports_reasoning": true,
+      "disabled_params": [],
+      "pricing": {
+        "input_per_million": 3.0,
+        "output_per_million": 15.0,
+        "cache_read_per_million": 0.3,
+        "cache_write_per_million": 3.75,
+        "above_200k_input_per_million": 6.0
+      }
+    },
+    {
+      "id": "claude-haiku-4-5",
+      "provider": "anthropic",
+      "tier": "small",
+      "context_window": 200000,
+      "max_output_tokens": 16384,
+      "supports_function_calling": true,
+      "supports_prompt_caching": true,
+      "supports_reasoning": false,
+      "disabled_params": [],
+      "pricing": {
+        "input_per_million": 0.8,
+        "output_per_million": 4.0,
+        "cache_read_per_million": 0.08,
+        "cache_write_per_million": 1.0
+      }
+    },
+    {
+      "id": "gpt-5",
+      "provider": "openai",
+      "tier": "large",
+      "context_window": 272000,
+      "max_output_tokens": 64000,
+      "supports_function_calling": true,
+      "supports_prompt_caching": true,
+      "supports_reasoning": true,
+      "disabled_params": ["temperature", "top_p"],
+      "pricing": {
+        "input_per_million": 5.0,
+        "output_per_million": 20.0,
+        "cache_read_per_million": 0.5,
+        "above_200k_input_per_million": 10.0
+      }
+    },
+    {
+      "id": "gpt-5-mini",
+      "provider": "openai",
+      "tier": "small",
+      "context_window": 200000,
+      "max_output_tokens": 32768,
+      "supports_function_calling": true,
+      "supports_prompt_caching": true,
+      "supports_reasoning": true,
+      "disabled_params": [],
+      "pricing": {
+        "input_per_million": 0.4,
+        "output_per_million": 1.6,
+        "cache_read_per_million": 0.04
+      }
+    },
+    {
+      "id": "deepseek-reasoner",
+      "provider": "deepseek",
+      "tier": "mid",
+      "context_window": 128000,
+      "max_output_tokens": 32768,
+      "supports_function_calling": true,
+      "supports_prompt_caching": true,
+      "supports_reasoning": true,
+      "disabled_params": ["temperature", "top_p"],
+      "pricing": {
+        "input_per_million": 0.55,
+        "output_per_million": 2.19,
+        "cache_read_per_million": 0.14
+      }
+    }
+  ]
+}

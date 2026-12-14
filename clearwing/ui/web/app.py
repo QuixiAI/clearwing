@@ -22,7 +22,7 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -300,7 +300,16 @@ def create_app(
             raise HTTPException(status_code=403, detail="Admin privileges required")
         return principal
 
+    def require_operator_ready() -> None:
+        if not _api_key and not setup_manager.is_configured:
+            raise HTTPException(
+                status_code=503,
+                detail="Operator API disabled: CLEARWING_WEB_API_KEY is not set",
+            )
+
     def _ws_authorized(websocket: WebSocket) -> bool:
+        if not _api_key and not setup_manager.is_configured:
+            return False
         x_api_key = websocket.headers.get("x-api-key") or websocket.query_params.get("api_key")
         authorization = websocket.headers.get("authorization")
         principal = _verify_credentials(x_api_key, authorization)
@@ -731,42 +740,87 @@ def create_app(
             store.close()
 
     # ---------------------------------------------------------------
-    # Operator & WebSocket endpoints (ADMIN)
+    # Operator & WebSocket endpoints (ADMIN, unlocked dynamically on setup)
     # ---------------------------------------------------------------
 
+    permissions.register(
+        "/api/sessions/{session_id}/message", RoutePermission.AUTHENTICATED, methods=["POST"]
+    )
+    permissions.register(
+        "/api/sessions/{session_id}/approve", RoutePermission.ADMIN, methods=["POST"]
+    )
     permissions.register("/api/operate", RoutePermission.ADMIN, methods=["POST"])
     permissions.register("/api/operate/{session_id}", RoutePermission.ADMIN, methods=["GET"])
+    permissions.register(
+        "/api/operate/{session_id}/pause", RoutePermission.ADMIN, methods=["POST"]
+    )
+    permissions.register(
+        "/api/operate/{session_id}/resume", RoutePermission.ADMIN, methods=["POST"]
+    )
+    permissions.register(
+        "/api/operate/{session_id}/cancel", RoutePermission.ADMIN, methods=["POST"]
+    )
     permissions.register("/ws/agent", RoutePermission.ADMIN)
+
+    _operator_tasks: dict[str, asyncio.Task[Any]] = {}
+    _pending_approvals: dict[str, asyncio.Queue[dict[str, Any]]] = {}
 
     if not _api_key and not setup_manager.is_configured:
         logger.error(
-            "CLEARWING_WEB_API_KEY is not set; refusing to mount /api/operate* "
-            "and /ws/agent. Set the environment variable and restart to enable "
-            "the operator endpoints."
+            "CLEARWING_WEB_API_KEY is not set; /api/operate* and /ws/agent will "
+            "return 503 until CLEARWING_WEB_API_KEY is set or /api/auth/setup completes."
         )
 
-        @app.post("/api/operate")
-        async def _operate_disabled_post() -> JSONResponse:
-            raise HTTPException(
-                status_code=503,
-                detail="Operator API disabled: CLEARWING_WEB_API_KEY is not set",
-            )
+    @app.post(
+        "/api/sessions/{session_id}/message",
+        dependencies=[Depends(require_authenticated)],
+    )
+    async def session_message(session_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Submit a user or steering message into a session and publish to SSE."""
+        text = str(body.get("content") or body.get("text") or "").strip()
+        if not text:
+            raise HTTPException(status_code=400, detail="content is required")
+        try:
+            mentions = parse_chat_mentions(text)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        mention_dicts = [{"kind": m.kind, "record_id": m.record_id} for m in mentions]
+        event = broadcaster.publish(
+            session_id,
+            "user_message",
+            {"content": text, "mentions": mention_dicts},
+        )
+        return {
+            "session_id": session_id,
+            "event_id": event.event_id,
+            "mentions": mention_dicts,
+            "status": "accepted",
+        }
 
-        @app.get("/api/operate/{session_id}")
-        async def _operate_disabled_get(session_id: str) -> JSONResponse:
-            raise HTTPException(
-                status_code=503,
-                detail="Operator API disabled: CLEARWING_WEB_API_KEY is not set",
-            )
+    @app.post(
+        "/api/sessions/{session_id}/approve",
+        dependencies=[Depends(require_operator_ready), Depends(require_admin)],
+    )
+    async def session_approve(session_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Resolve a pending approval (allow / deny / redirect) for a session."""
+        action = str(body.get("action") or ("allow" if body.get("approved") else "deny")).lower()
+        if action not in ("allow", "deny", "redirect"):
+            raise HTTPException(status_code=400, detail="action must be allow, deny, or redirect")
+        decision = {
+            "action": action,
+            "approved": action in ("allow", "redirect"),
+            "reason": str(body.get("reason") or ""),
+            "redirect_args": body.get("redirect_args"),
+        }
+        queue = _pending_approvals.setdefault(session_id, asyncio.Queue())
+        queue.put_nowait(decision)
+        event = broadcaster.publish(session_id, "approval_resolved", decision)
+        return {"session_id": session_id, "event_id": event.event_id, **decision}
 
-        @app.websocket("/ws/agent")
-        async def _ws_disabled(websocket: WebSocket) -> None:
-            await websocket.close(code=1008)
-
-        permissions.assert_all_routes_registered(app)
-        return app
-
-    @app.post("/api/operate", dependencies=[Depends(require_admin)])
+    @app.post(
+        "/api/operate",
+        dependencies=[Depends(require_operator_ready), Depends(require_admin)],
+    )
     async def start_operator(request_body: dict[str, Any]) -> dict[str, Any]:
         """Start an autonomous Operator agent session."""
         target = request_body.get("target")
@@ -774,21 +828,73 @@ def create_app(
         if not target or not goals:
             raise HTTPException(status_code=400, detail="target and goals are required")
 
+        resolved_model = request_body.get("model")
+        if not resolved_model:
+            try:
+                from clearwing.core import Config
+                from clearwing.providers import resolve_llm_endpoint
+
+                resolved_model = resolve_llm_endpoint(
+                    config_provider=Config().get_provider_section()
+                ).model
+            except Exception:
+                resolved_model = "claude-sonnet-4-6"
+
         session_id = uuid.uuid4().hex[:8]
         _sessions[session_id] = {
             "status": "running",
             "target": target,
             "goals": goals,
+            "paused": False,
             "result": None,
         }
         broadcaster.publish(session_id, "session_started", {"target": target, "goals": goals})
 
         async def run_operator() -> None:
+            bus = EventBus()
+            sse_handlers: dict[EventType, Any] = {}
+            bridge_map = {
+                EventType.TOOL_START: "tool_start",
+                EventType.TOOL_RESULT: "tool_result",
+                EventType.FLAG_FOUND: "flag_found",
+                EventType.COST_UPDATE: "cost_update",
+                EventType.FINDING_RECORDED: "finding_recorded",
+                EventType.APPROVAL_NEEDED: "approval_needed",
+                EventType.ASSET_DISCOVERED: "asset_discovered",
+            }
+            for et, kind in bridge_map.items():
+
+                def _make_bridge(event_kind: str) -> Any:
+                    def _bridge(data: Any) -> None:
+                        try:
+                            payload = (
+                                data
+                                if isinstance(data, dict)
+                                else asdict(data)
+                                if hasattr(data, "__dataclass_fields__")
+                                else {"value": str(data)}
+                            )
+                            broadcaster.publish(session_id, event_kind, payload)
+                        except Exception:
+                            logger.debug("SSE bridge failed for %s", event_kind, exc_info=True)
+
+                    return _bridge
+
+                h = _make_bridge(kind)
+                sse_handlers[et] = h
+                bus.subscribe(et, h)
+
             try:
+
+                def on_message(role: str, content: str) -> None:
+                    broadcaster.publish(
+                        session_id, "operator_message", {"role": role, "content": content}
+                    )
+
                 config = OperatorConfig(
                     goals=goals,
                     target=target,
-                    model=request_body.get("model", "claude-sonnet-4-6"),
+                    model=resolved_model,
                     base_url=request_body.get("base_url"),
                     api_key=request_body.get("api_key"),
                     max_turns=request_body.get("max_turns", 50),
@@ -796,6 +902,7 @@ def create_app(
                     auto_approve_exploits=False,
                     lhost=request_body.get("lhost", "host.docker.internal"),
                     lport=request_body.get("lport", 9999),
+                    on_message=on_message,
                 )
                 operator = OperatorAgent(config)
                 result = await operator.arun()
@@ -814,21 +921,69 @@ def create_app(
                 broadcaster.publish(
                     session_id, "session_completed", {"status": result.status}
                 )
+            except asyncio.CancelledError:
+                _sessions[session_id]["status"] = "cancelled"
+                broadcaster.publish(session_id, "session_cancelled", {"status": "cancelled"})
             except Exception as exc:
                 _sessions[session_id]["status"] = "error"
                 _sessions[session_id]["result"] = {"error": str(exc)}
                 broadcaster.publish(session_id, "error", {"message": str(exc)})
+            finally:
+                for et, h in sse_handlers.items():
+                    bus.unsubscribe(et, h)
+                _operator_tasks.pop(session_id, None)
 
-        asyncio.create_task(run_operator())
+        _operator_tasks[session_id] = asyncio.create_task(run_operator())
 
         return {"session_id": session_id, "status": "running"}
 
-    @app.get("/api/operate/{session_id}", dependencies=[Depends(require_admin)])
+    @app.get(
+        "/api/operate/{session_id}",
+        dependencies=[Depends(require_operator_ready), Depends(require_admin)],
+    )
     async def get_operator_status(session_id: str) -> dict[str, Any]:
         """Get the status of an operator session."""
         if session_id not in _sessions:
             raise HTTPException(status_code=404, detail="Session not found")
         return _sessions[session_id]
+
+    @app.post(
+        "/api/operate/{session_id}/pause",
+        dependencies=[Depends(require_operator_ready), Depends(require_admin)],
+    )
+    async def pause_operator(session_id: str) -> dict[str, Any]:
+        if session_id not in _sessions:
+            raise HTTPException(status_code=404, detail="Session not found")
+        _sessions[session_id]["paused"] = True
+        _sessions[session_id]["status"] = "paused"
+        broadcaster.publish(session_id, "session_paused", {"paused": True})
+        return {"session_id": session_id, "status": "paused"}
+
+    @app.post(
+        "/api/operate/{session_id}/resume",
+        dependencies=[Depends(require_operator_ready), Depends(require_admin)],
+    )
+    async def resume_operator(session_id: str) -> dict[str, Any]:
+        if session_id not in _sessions:
+            raise HTTPException(status_code=404, detail="Session not found")
+        _sessions[session_id]["paused"] = False
+        _sessions[session_id]["status"] = "running"
+        broadcaster.publish(session_id, "session_resumed", {"paused": False})
+        return {"session_id": session_id, "status": "running"}
+
+    @app.post(
+        "/api/operate/{session_id}/cancel",
+        dependencies=[Depends(require_operator_ready), Depends(require_admin)],
+    )
+    async def cancel_operator(session_id: str) -> dict[str, Any]:
+        if session_id not in _sessions:
+            raise HTTPException(status_code=404, detail="Session not found")
+        task = _operator_tasks.get(session_id)
+        if task is not None and not task.done():
+            task.cancel()
+        _sessions[session_id]["status"] = "cancelled"
+        broadcaster.publish(session_id, "session_cancelled", {"status": "cancelled"})
+        return {"session_id": session_id, "status": "cancelled"}
 
     # ---------------------------------------------------------------
     # WebSocket endpoint for real-time streaming

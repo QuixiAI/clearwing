@@ -551,6 +551,13 @@
       } else {
         for (const s of sessions) {
           const tr = document.createElement("tr");
+          tr.style.cursor = "pointer";
+          tr.title = "Click to inspect session in Chat & SSE";
+          tr.onclick = () => {
+            document.getElementById("sse-session-id").value = s.session_id;
+            switchTab("chat");
+            connectSSE();
+          };
           [s.session_id, s.target, s.model, s.status, "$" + Number(s.cost_usd || 0).toFixed(4)].forEach((val) => {
             const td = document.createElement("td");
             td.textContent = String(val ?? "");
@@ -564,14 +571,14 @@
     }
   }
 
-  // Fetch-based SSE with header-only auth (never query strings) and redirect: "error"
-  async function connectSSE() {
+  // Fetch-based SSE with header-only auth, single-shot Last-Event-ID cursor recovery, and redirect: "error"
+  async function connectSSE(isRetry = false) {
     disconnectSSE();
     const sessionId = document.getElementById("sse-session-id").value.trim() || "default";
     const ctrl = new AbortController();
     state.sseAbort = ctrl;
     const pill = document.getElementById("sse-pill");
-    pill.textContent = "SSE Connecting...";
+    pill.textContent = isRetry ? "SSE Reattaching..." : "SSE Connecting...";
     pill.className = "pill warn";
 
     try {
@@ -605,6 +612,11 @@
       }
     } catch (err) {
       if (err.name !== "AbortError") {
+        if (!isRetry) {
+          appendChat("SSE transient drop (" + err.message + "); reattaching once from Last-Event-ID " + state.lastEventId + "...", "event");
+          setTimeout(() => connectSSE(true), 1200);
+          return;
+        }
         appendChat("SSE disconnected: " + err.message, "error");
         pill.textContent = "SSE Error";
         pill.className = "pill err";
@@ -657,20 +669,36 @@
   }
 
   async function validateAndSendChat() {
+    const sessionId = document.getElementById("sse-session-id").value.trim() || "default";
     const text = document.getElementById("chat-input").value.trim();
     if (!text) return;
     try {
-      const resp = await apiFetch("/api/mentions/validate", {
+      const resp = await apiFetch("/api/sessions/" + encodeURIComponent(sessionId) + "/message", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text })
+        body: JSON.stringify({ content: text })
       });
       const data = await resp.json();
-      appendChat("You: " + text + " (" + data.count + " validated mentions)", "user");
+      appendChat("You: " + text + " (" + (data.mentions || []).length + " validated mentions)", "user");
       document.getElementById("chat-input").value = "";
       previewMentions();
     } catch (err) {
-      appendChat("Mention validation error: " + err.message, "error");
+      appendChat("Chat send error: " + err.message, "error");
+    }
+  }
+
+  async function sendApprovalDecision(action) {
+    const sessionId = document.getElementById("sse-session-id").value.trim() || "default";
+    try {
+      const resp = await apiFetch("/api/sessions/" + encodeURIComponent(sessionId) + "/approve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action })
+      });
+      const data = await resp.json();
+      appendChat("Approval resolved: " + data.action, "event");
+    } catch (err) {
+      appendChat("Approval error: " + err.message, "error");
     }
   }
 
@@ -704,12 +732,44 @@
       const resp = await apiFetch("/api/operate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ target, goals: goal ? [goal] : [], model })
+        body: JSON.stringify({ target, goals: goal ? [goal] : [], model: model || undefined })
+      });
+      const data = await resp.json();
+      state.activeOperatorId = data.session_id;
+      document.getElementById("sse-session-id").value = data.session_id;
+      document.getElementById("op-output").textContent = JSON.stringify(data, null, 2);
+      connectSSE();
+    } catch (err) {
+      document.getElementById("op-output").textContent = "Error: " + err.message;
+    }
+  }
+
+  async function controlOperator(action) {
+    const sid = state.activeOperatorId || document.getElementById("sse-session-id").value.trim();
+    if (!sid) return;
+    try {
+      const resp = await apiFetch("/api/operate/" + encodeURIComponent(sid) + "/" + action, {
+        method: "POST"
       });
       const data = await resp.json();
       document.getElementById("op-output").textContent = JSON.stringify(data, null, 2);
     } catch (err) {
-      document.getElementById("op-output").textContent = "Error: " + err.message;
+      document.getElementById("op-output").textContent = "Control error: " + err.message;
+    }
+  }
+
+  async function disclosureAction(findingId, action) {
+    try {
+      const resp = await apiFetch("/api/disclosure/" + encodeURIComponent(findingId) + "/" + action, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reviewer: "web" })
+      });
+      const data = await resp.json();
+      setFooter("Disclosure " + findingId + ": " + data.status);
+      loadDisclosureQueue();
+    } catch (err) {
+      setFooter("Disclosure error: " + err.message);
     }
   }
 

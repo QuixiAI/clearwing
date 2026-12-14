@@ -25,6 +25,8 @@ class StatusBar(Static):
     total_cost = reactive(0.0)
     agent_state = reactive("IDLE")
     is_paused = reactive(False)
+    queued_count = reactive(0)
+    transcript_mode = reactive(False)
     elapsed = reactive(0)
 
     def __init__(self, target=None, session_id=None, **kwargs):
@@ -46,8 +48,10 @@ class StatusBar(Static):
         hours, minutes = divmod(minutes, 60)
 
         pause_indicator = " [PAUSED]" if self.is_paused else ""
+        queue_indicator = f" [+{self.queued_count} queued]" if self.queued_count else ""
+        view_indicator = " [FULL]" if self.transcript_mode else ""
 
-        left = f" {self.agent_state}{pause_indicator} | Target: {self.target}"
+        left = f" {self.agent_state}{pause_indicator}{queue_indicator}{view_indicator} | Target: {self.target}"
         center = f"Tokens: {self.total_tokens:,} | Cost: ${self.total_cost:.4f}"
         right = f"Session: {self._session_id} | {hours:02d}:{minutes:02d}:{seconds:02d} "
 
@@ -68,3 +72,9 @@ class StatusBar(Static):
 
     def update_state(self, state: str) -> None:
         self.agent_state = state
+
+    def update_queue(self, count: int) -> None:
+        self.queued_count = count
+
+    def update_view_mode(self, transcript: bool) -> None:
+        self.transcript_mode = transcript

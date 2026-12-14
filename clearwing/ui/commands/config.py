@@ -36,11 +36,20 @@ def add_parser(subparsers):
 
 def handle(cli, args):
     """Show or edit configuration."""
+    import yaml
+
     if args.set:
         key, value = args.set
         keys = key.split(".")
-        cli.config.set(*keys, value=value)
-        cli.console.print(f"[green]Set {key} = {value}[/green]")
+        coerced = _coerce_value(value)
+        cli.config.set(*keys, value=coerced)
+        if not args.save:
+            _merge_persist_key(cli.config.DEFAULT_CONFIG_PATH, keys, coerced)
+            cli.console.print(
+                f"[green]Set {key} = {coerced!r} (saved to {cli.config.DEFAULT_CONFIG_PATH})[/green]"
+            )
+        else:
+            cli.console.print(f"[green]Set {key} = {coerced!r}[/green]")
 
     if args.set_provider is not None:
         _apply_set_provider(cli, args.set_provider)
@@ -54,7 +63,50 @@ def handle(cli, args):
         cli.config.save(args.save)
         cli.console.print(f"[green]Configuration saved to {args.save}[/green]")
 
-    cli.console.print(Panel(str(cli.config.config), title="Current Configuration"))
+    rendered = yaml.safe_dump(cli.config.config, default_flow_style=False, sort_keys=True)
+    cli.console.print(Panel(rendered.rstrip(), title="Current Configuration", border_style="cyan"))
+
+
+def _coerce_value(raw: str):
+    """Parse common YAML scalar literals (bool/int/float) while preserving strings."""
+    low = raw.strip().lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    try:
+        return int(raw)
+    except ValueError:
+        pass
+    try:
+        return float(raw)
+    except ValueError:
+        return raw
+
+
+def _merge_persist_key(path, keys: list[str], value) -> None:
+    """Persist a single dotted key into ~/.clearwing/config.yaml without dumping defaults."""
+    import yaml
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing: dict = {}
+    if path.exists():
+        try:
+            loaded = yaml.safe_load(path.read_text()) or {}
+            if isinstance(loaded, dict):
+                existing = loaded
+        except Exception:
+            existing = {}
+
+    cursor = existing
+    for part in keys[:-1]:
+        nxt = cursor.get(part)
+        if not isinstance(nxt, dict):
+            nxt = {}
+            cursor[part] = nxt
+        cursor = nxt
+    cursor[keys[-1]] = value
+    path.write_text(yaml.safe_dump(existing, default_flow_style=False, sort_keys=True))
 
 
 def _apply_set_provider(cli, pairs: list[str]) -> None:

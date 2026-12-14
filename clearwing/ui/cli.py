@@ -67,10 +67,22 @@ class CLI:
         parser.print_help()
 
     def _create_parser(self) -> argparse.ArgumentParser:
-        """Create argument parser with subcommands from command modules."""
+        """Create argument parser with grouped subcommand help."""
+        epilog = (
+            "command groups:\n"
+            "  Setup & Diagnostics:       setup (init), doctor, config, models, prestage\n"
+            "  Interactive & Autonomous:  interactive, operate, webui, sessions, mcp\n"
+            "  Scanning & ASM:            scan, asm, parallel, tool\n"
+            "  SourceHunt & Disclosure:   sourcehunt, campaign, remediate, disclose, report, history, graph, visualize\n"
+            "  Benchmarks & CI:           bench, eval, ci\n"
+            "\n"
+            "Run `clearwing <command> --help` for command-specific options."
+        )
         parser = argparse.ArgumentParser(
             prog="clearwing",
-            description="Clearwing - Comprehensive Vulnerability Scanner and Exploiter",
+            description="Clearwing - Autonomous Security Assessment, SourceHunt & Exploitation Platform",
+            epilog=epilog,
+            formatter_class=argparse.RawDescriptionHelpFormatter,
         )
         parser.add_argument(
             "-V",

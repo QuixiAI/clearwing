@@ -14,7 +14,7 @@ import logging
 import uuid
 import warnings
 from dataclasses import asdict, dataclass, field
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, Field, model_serializer
 
@@ -215,7 +215,14 @@ class Finding:
     # Legacy network-finding fields (CICDRunner)
     cve: str | None = None  # CVE identifier for network findings
     cvss: float | None = None  # CVSS score
+    cvss_vector: str = ""  # CVSS 3.1 vector string (computed-only scoring)
     details: str = ""  # legacy details blob
+
+    # Finding epistemics (v1.1)
+    counterevidence: str = ""  # strongest case against this finding
+    assumptions: list[str] = field(default_factory=list)
+    confidence_rationale: str = ""
+    severity_change_conditions: list[str] = field(default_factory=list)
 
     # Extensible payload — v0.2/v0.3 seams, retro-hunt fields, etc.
     extra: dict[str, Any] = field(default_factory=dict)
@@ -390,6 +397,58 @@ class Finding:
             return
         if _EVIDENCE_RANK[new_level] > _EVIDENCE_RANK[current]:
             self.evidence_level = new_level
+
+    def compute_cvss_from_vector(self, vector_string: str) -> float:
+        """Deterministically compute CVSS 3.1 score from an 8-metric vector string."""
+        from clearwing.safety.scoring.cvss import CVSSCalculator
+
+        score, _rating = CVSSCalculator().score_from_string(vector_string)
+        self.cvss_vector = vector_string
+        self.cvss = score
+        return score
+
+    def validate_epistemics(self) -> list[str]:
+        """Validate epistemic rigor fields and return a list of missing/invalid items."""
+        errors: list[str] = []
+        if not self.counterevidence.strip():
+            errors.append("counterevidence is required (state the strongest case against)")
+        if self.confidence != "high" and not self.confidence_rationale.strip():
+            errors.append("confidence_rationale is required when confidence < high")
+        if self.cvss_vector:
+            from clearwing.safety.scoring.cvss import CVSSCalculator
+
+            try:
+                expected, _ = CVSSCalculator().score_from_string(self.cvss_vector)
+                if self.cvss is not None and abs(self.cvss - expected) > 0.05:
+                    errors.append(
+                        f"cvss {self.cvss} does not match computed vector score {expected}"
+                    )
+            except Exception as exc:
+                errors.append(f"invalid cvss_vector: {exc}")
+        return errors
+
+    _VERIFIER_PROTECTED_FIELDS: ClassVar[frozenset[str]] = frozenset(
+        {
+            "verified",
+            "severity_verified",
+            "verifier_pro_argument",
+            "verifier_counter_argument",
+            "verifier_tie_breaker",
+            "verifier_session_id",
+            "evidence_level",
+        }
+    )
+
+    def apply_reporter_update(self, updates: dict[str, Any]) -> None:
+        """Apply prose/metadata edits from a reporter while keeping verifier verdicts immutable."""
+        forbidden = sorted(set(updates.keys()) & self._VERIFIER_PROTECTED_FIELDS)
+        if forbidden:
+            raise PermissionError(
+                f"Reporter cannot modify verifier-protected field(s): {', '.join(forbidden)}"
+            )
+        for key, value in updates.items():
+            if hasattr(self, key):
+                setattr(self, key, value)
 
 
 # --- Converters: from legacy shapes → Finding ------------------------------

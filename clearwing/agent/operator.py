@@ -18,10 +18,54 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from clearwing.agent.graph import _create_llm, create_agent
+from clearwing.agent.run_budget import RunBudget
 from clearwing.agent.runtime import Command
 from clearwing.providers import ProviderManager
 
 logger = logging.getLogger(__name__)
+
+
+class SubagentCircuitBreaker:
+    """Tracks consecutive specialist failures and emits [TERMINAL] after threshold.
+
+    Prevents orchestrator retry loops by converting repeated failures into an
+    explicit terminal signal and capping persisted transcript payloads.
+    """
+
+    MAX_CONSECUTIVE_FAILURES: int = 3
+    PERSISTED_RESULT_CAP_BYTES: int = 8192
+
+    def __init__(self, max_failures: int = MAX_CONSECUTIVE_FAILURES) -> None:
+        self.max_failures = max(1, max_failures)
+        self._consecutive: dict[str, int] = {}
+
+    def record_success(self, specialist_key: str) -> None:
+        self._consecutive.pop(specialist_key, None)
+
+    def record_failure(self, specialist_key: str, error: str) -> tuple[bool, str]:
+        """Record a specialist failure; returns ``(is_terminal, formatted_message)``."""
+        count = self._consecutive.get(specialist_key, 0) + 1
+        self._consecutive[specialist_key] = count
+        is_terminal = count >= self.max_failures
+        prefix = "[TERMINAL] " if is_terminal else ""
+        msg = (
+            f"{prefix}Specialist '{specialist_key}' failed ({count}/{self.max_failures}): "
+            f"{error[:500]}"
+        )
+        if is_terminal:
+            msg += " — stop re-delegating this specialist and pivot strategy."
+        return is_terminal, msg
+
+    def is_open(self, specialist_key: str) -> bool:
+        return self._consecutive.get(specialist_key, 0) >= self.max_failures
+
+    @classmethod
+    def cap_persisted_result(cls, content: str) -> str:
+        raw = content.encode("utf-8", errors="replace")
+        if len(raw) <= cls.PERSISTED_RESULT_CAP_BYTES:
+            return content
+        kept = raw[: cls.PERSISTED_RESULT_CAP_BYTES].decode("utf-8", errors="ignore")
+        return f"{kept}\n[... transcript persisted copy capped at {cls.PERSISTED_RESULT_CAP_BYTES} bytes ...]"
 
 
 @dataclass
@@ -128,6 +172,39 @@ class OperatorAgent:
         self._progress: list[str] = []
         self._escalated = False
         self._scan_gate_nudges = 0
+        self._premature_closure_nudges = 0
+        self._pending_review_ids: list[str] = []
+        self.circuit_breaker = SubagentCircuitBreaker()
+        self.run_budget = RunBudget(
+            max_turns=config.max_turns,
+            max_usd=config.cost_limit if config.cost_limit > 0 else 0.0,
+        )
+
+    def register_specialist_result(self, task_id: str) -> None:
+        """Mark a specialist output as requiring operator review before next dispatch."""
+        if task_id not in self._pending_review_ids:
+            self._pending_review_ids.append(task_id)
+
+    def acknowledge_review(self, task_id: str | None = None) -> None:
+        """Clear pending review gate for a specific task or all reviewed tasks."""
+        if task_id is None:
+            self._pending_review_ids.clear()
+        elif task_id in self._pending_review_ids:
+            self._pending_review_ids.remove(task_id)
+
+    def can_dispatch_specialist(self) -> tuple[bool, str]:
+        """Enforce mandatory review gate and 90% subagent USD cutoff."""
+        if self._pending_review_ids:
+            return (
+                False,
+                f"Review pending specialist results before next dispatch: {self._pending_review_ids}",
+            )
+        if not self.run_budget.can_start_worker():
+            return (
+                False,
+                "Budget entered 90% subagent cutoff / wrap-up reserve; synthesize findings instead.",
+            )
+        return True, ""
 
     def run(self) -> OperatorResult:
         """Run the operator loop to completion (sync wrapper over :meth:`arun`)."""

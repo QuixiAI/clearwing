@@ -122,3 +122,6 @@ logs/
 
 # Local Claude Code settings
 .claude/
+
+# Optional Rust crate build artifacts
+crates/*/target/

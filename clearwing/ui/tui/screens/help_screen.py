@@ -11,29 +11,33 @@ HELP_TEXT = """\
 [bold cyan]Clearwing TUI — Help[/bold cyan]
 
 [bold]Keybindings[/bold]
-  [yellow]Ctrl+P[/yellow]    Pause / Resume the agent
-  [yellow]Ctrl+Q[/yellow]    Quit the application
-  [yellow]F1[/yellow]        Show this help screen
-  [yellow]Escape[/yellow]    Close this dialog
+  [yellow]Ctrl+P[/yellow]        Pause / Resume the agent
+  [yellow]Ctrl+C / Esc[/yellow]  Interrupt current turn (press Ctrl+C twice to hard cancel)
+  [yellow]Ctrl+O[/yellow]        Toggle Prompt (compact) vs Transcript (full) mode
+  [yellow]Ctrl+Q[/yellow]        Quit the application
+  [yellow]F1[/yellow]            Show this help screen
+  [yellow]Up / Down[/yellow]     Navigate input history (PageUp/PageDown scrolls feed)
+  [yellow]Tab[/yellow]           Autocomplete /slash commands
 
-[bold]Input Commands[/bold]
-  Type any message in the input bar to send instructions
-  to the running agent.
-
-  Special commands (prefix with /):
-    [green]/status[/green]     Show current agent status
-    [green]/cost[/green]       Show token usage and cost summary
-    [green]/pause[/green]      Pause the agent
-    [green]/resume[/green]     Resume the agent
-    [green]/quit[/green]       Quit the application
+[bold]Slash Commands[/bold]
+    [green]/status[/green]       Show current agent status, model, and queue depth
+    [green]/cost[/green]         Show token usage and cost summary
+    [green]/model [name][/green] Show or switch active LLM model live
+    [green]/pause[/green]        Pause the agent before the next step
+    [green]/resume[/green]       Resume a paused agent
+    [green]/cancel[/green]       Cancel the currently running turn
+    [green]/transcript[/green]   Toggle compact Prompt vs full Transcript view
+    [green]/btw <q>[/green]      Ask a non-mutating side question
+    [green]/clear[/green]        Clear the activity feed
+    [green]/help[/green]         Open this help dialog
+    [green]/quit[/green]         Quit the application
 
 [bold]Activity Feed[/bold]
-  The main area displays agent activity in real time:
-    [blue]Blue[/blue]        Informational messages
-    [green]Green[/green]      Success / completion messages
-    [yellow]Yellow[/yellow]     Warnings and approval requests
-    [red]Red[/red]        Errors
-    [magenta]Magenta[/magenta]    Captured flags
+  [blue]Blue[/blue]        Informational messages
+  [green]Green[/green]       Agent responses / completions
+  [yellow]Yellow[/yellow]      Warnings and approval requests
+  [red]Red[/red]         Errors
+  [magenta]Magenta[/magenta]     Captured flags
 
 [dim]Press Escape to close this dialog.[/dim]
 """

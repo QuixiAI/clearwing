@@ -281,7 +281,20 @@ class WorkflowEngine:
 
         with self._lock:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            import hashlib
+            import os
+
+            dag_canon = json.dumps(
+                [{"id": s.id, "deps": sorted(s.dependencies)} for s in self._state.steps],
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            data.setdefault("metadata", {})["workflow_snapshot_sha256"] = hashlib.sha256(
+                dag_canon.encode()
+            ).hexdigest()
+            tmp_path = path.with_suffix(".json.tmp")
+            tmp_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            os.replace(tmp_path, path)
 
     def _load_checkpoint(self, workflow_id: str) -> WorkflowState | None:
         """Load workflow state from a checkpoint file."""
