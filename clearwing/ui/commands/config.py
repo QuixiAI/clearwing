@@ -63,8 +63,19 @@ def handle(cli, args):
         cli.config.save(args.save)
         cli.console.print(f"[green]Configuration saved to {args.save}[/green]")
 
-    rendered = yaml.safe_dump(cli.config.config, default_flow_style=False, sort_keys=True)
+    rendered = yaml.safe_dump(
+        _summarize_for_display(cli.config.config), default_flow_style=False, sort_keys=True
+    )
     cli.console.print(Panel(rendered.rstrip(), title="Current Configuration", border_style="cyan"))
+
+
+def _summarize_for_display(obj):
+    """Collapse huge default lists (like 1024 common_ports) when printing config."""
+    if isinstance(obj, dict):
+        return {k: _summarize_for_display(v) for k, v in obj.items()}
+    if isinstance(obj, list) and len(obj) > 20:
+        return f"<{len(obj)} items: {obj[0]}..{obj[-1]}>"
+    return obj
 
 
 def _coerce_value(raw: str):

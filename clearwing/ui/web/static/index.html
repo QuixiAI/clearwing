@@ -325,7 +325,9 @@
           <div id="mention-preview" class="muted">Parsed mentions: none</div>
           <div class="row">
             <input id="chat-input" class="field grow" placeholder="Message or @[finding#12] reference..." oninput="previewMentions()">
-            <button onclick="validateAndSendChat()">Validate Mentions</button>
+            <button onclick="validateAndSendChat()">Send</button>
+            <button class="secondary" onclick="sendApprovalDecision('allow')">Allow</button>
+            <button class="secondary" onclick="sendApprovalDecision('deny')">Deny</button>
           </div>
         </div>
       </div>
@@ -344,12 +346,15 @@
     <div class="card">
       <h2>Launch Autonomous Operator</h2>
       <div class="row" style="margin-bottom:8px;">
-        <input id="op-target" class="field grow" placeholder="Target (e.g. 10.0.0.1)">
-        <input id="op-model" class="field" value="claude-sonnet-4-6" placeholder="Model">
+        <input id="op-target" class="field grow" placeholder="Target (e.g. 10.0.0.1 or http://127.0.0.1:8080)">
+        <input id="op-model" class="field" value="" placeholder="Default configured model">
       </div>
       <div class="row">
         <input id="op-goal" class="field grow" placeholder="Goal (e.g. Enumerate HTTP services)">
         <button onclick="startOperator()">Start Operator</button>
+        <button class="secondary" onclick="controlOperator('pause')">Pause</button>
+        <button class="secondary" onclick="controlOperator('resume')">Resume</button>
+        <button class="secondary" onclick="controlOperator('cancel')">Cancel</button>
       </div>
       <pre id="op-output" class="code" style="margin-top:10px;">No active operator task.</pre>
     </div>
@@ -443,11 +448,20 @@
 
 <script>
   const state = {
-    authMode: "api-key",
-    authToken: "",
+    authMode: sessionStorage.getItem("cw_auth_mode") || "api-key",
+    authToken: sessionStorage.getItem("cw_auth_token") || "",
     sseAbort: null,
     lastEventId: 0
   };
+  if (state.authToken) {
+    document.getElementById("auth-mode").value = state.authMode;
+    document.getElementById("auth-secret").value = state.authToken;
+  }
+
+  function persistAuth() {
+    sessionStorage.setItem("cw_auth_mode", state.authMode);
+    sessionStorage.setItem("cw_auth_token", state.authToken);
+  }
 
   function authHeaders(extra) {
     const headers = Object.assign({}, extra || {});
@@ -483,6 +497,7 @@
   function applyAuth() {
     state.authMode = document.getElementById("auth-mode").value;
     state.authToken = document.getElementById("auth-secret").value.trim();
+    persistAuth();
     setFooter("Auth configured (" + state.authMode + ")");
     refreshAll();
   }
@@ -846,6 +861,7 @@
       if (!resp.ok) throw new Error(data.detail || ("HTTP " + resp.status));
       state.authMode = "bearer";
       state.authToken = data.access_token;
+      persistAuth();
       document.getElementById("auth-mode").value = "bearer";
       document.getElementById("auth-secret").value = data.access_token;
       setFooter("Setup complete; JWT issued");
@@ -869,6 +885,7 @@
       if (!resp.ok) throw new Error(data.detail || ("HTTP " + resp.status));
       state.authMode = "bearer";
       state.authToken = data.access_token;
+      persistAuth();
       document.getElementById("auth-mode").value = "bearer";
       document.getElementById("auth-secret").value = data.access_token;
       setFooter("Authenticated with HS256 JWT");

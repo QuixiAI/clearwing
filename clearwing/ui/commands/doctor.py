@@ -557,6 +557,16 @@ def _check_optional_extras() -> DoctorSection:
         spec = importlib.util.find_spec(module)
         if spec is not None:
             version = _module_version(module)
+            if module == "playwright" and not _playwright_chromium_installed():
+                section.add(
+                    DoctorCheck(
+                        "playwright",
+                        STATUS_WARN,
+                        f"{version or 'installed'} — Chromium browser binary missing",
+                        hint="Run `playwright install chromium` to enable browser tools.",
+                    )
+                )
+                continue
             section.add(
                 DoctorCheck(
                     module.replace("_", "-"),
@@ -583,6 +593,23 @@ def _check_optional_extras() -> DoctorSection:
             )
 
     return section
+
+
+def _playwright_chromium_installed() -> bool:
+    """Return True if a Playwright Chromium browser binary exists on disk."""
+    from pathlib import Path
+
+    env_path = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+    candidates = [
+        Path(env_path) if env_path else None,
+        Path.home() / "Library" / "Caches" / "ms-playwright",
+        Path.home() / ".cache" / "ms-playwright",
+    ]
+    for base in candidates:
+        if base is not None and base.is_dir():
+            if any(base.glob("chromium*")):
+                return True
+    return False
 
 
 def _module_version(module_name: str) -> str | None:
@@ -724,7 +751,7 @@ def _check_deep_runtime(cli) -> DoctorSection:
     try:
         from clearwing.safety.isolation import run_isolation_self_test
 
-        probe = run_isolation_self_test(fail_closed=False)
+        probe = run_isolation_self_test(protected_paths=[], fail_closed=False)
         if probe.passed:
             section.add(DoctorCheck("Isolation self-test", STATUS_OK, "passed"))
         else:

@@ -78,6 +78,8 @@ class CostTracker:
         ``cached_input`` rate when defined, else at the full input rate. Unknown
         models fall back to the default (Sonnet) pricing.
         """
+        if model.lower().startswith("local/"):
+            return 0.0
         pricing = cls.PRICING.get(model, cls.PRICING[cls._DEFAULT_MODEL])
         cached_rate = pricing.get("cached_input", pricing["input"])
         uncached = max(input_tokens - cached_tokens, 0)

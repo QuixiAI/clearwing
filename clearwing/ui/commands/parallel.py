@@ -31,7 +31,7 @@ def add_parser(subparsers):
         help="Per-target timeout in minutes (default: 30)",
     )
     parser.add_argument(
-        "--model", default="claude-sonnet-4-6", help="LLM model name (default: claude-sonnet-4-6)"
+        "--model", default=None, help="LLM model name (defaults to configured provider model)"
     )
     parser.add_argument("--base-url", metavar="URL", help="OpenAI-compatible API base URL")
     parser.add_argument("--api-key", metavar="KEY", help="API key for the endpoint")
@@ -40,7 +40,15 @@ def add_parser(subparsers):
 
 def handle(cli, args):
     """Run parallel scans against multiple targets."""
+    from ...providers import resolve_llm_endpoint
     from ...runners.parallel import ParallelExecutor, ParallelScanConfig
+
+    endpoint = resolve_llm_endpoint(
+        cli_model=getattr(args, "model", None),
+        cli_base_url=getattr(args, "base_url", None),
+        cli_api_key=getattr(args, "api_key", None),
+        config_provider=cli.config.get_provider_section(),
+    )
 
     targets = [t.strip() for t in args.targets.split(",") if t.strip()]
     if not targets:
@@ -58,13 +66,13 @@ def handle(cli, args):
     config = ParallelScanConfig(
         targets=targets,
         max_parallel=args.max_parallel,
-        model=args.model,
+        model=args.model or endpoint.model,
         depth=args.depth,
         timeout_minutes=args.timeout,
         total_cost_limit=args.cost_limit or 0.0,
         on_target_complete=on_complete,
-        base_url=getattr(args, "base_url", None),
-        api_key=getattr(args, "api_key", None),
+        base_url=getattr(args, "base_url", None) or endpoint.base_url,
+        api_key=getattr(args, "api_key", None) or endpoint.api_key,
     )
 
     cli.console.print(

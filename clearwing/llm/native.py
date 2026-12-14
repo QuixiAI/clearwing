@@ -290,6 +290,7 @@ _REASONING_EFFORT_OVERRIDE_ALLOW: frozenset[str] = frozenset()
 _REASONING_EFFORT_LOW_DEFAULT_PATTERNS: tuple[str, ...] = (
     "deepseek-v4-flash",
     "qwen3.8",
+    "qwen4",
 )
 
 # Models that must NOT be sent ChatOptions(capture_reasoning_content=True):
@@ -1953,9 +1954,9 @@ class AsyncLLMClient:
         merely mention the parameter name.
         """
         text = str(exc).lower()
-        if "reasoning_effort" not in text:
+        if "reasoning_effort" not in text and "reasoning effort" not in text:
             return False
-        return "400" in text or "unsupported" in text
+        return "400" in text or "unsupported" in text or "unexpected" in text
 
     @staticmethod
     def _is_native_http_rejection(exc: BaseException) -> bool:

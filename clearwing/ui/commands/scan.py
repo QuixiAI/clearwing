@@ -27,6 +27,11 @@ def add_parser(subparsers):
         help="Report format",
     )
     parser.add_argument("-v", "--verbose", action="store_true", help="Verbose output")
+    parser.add_argument(
+        "--no-save",
+        action="store_true",
+        help="Do not persist scan results to the local Clearwing database",
+    )
     return parser
 
 
@@ -60,24 +65,28 @@ def handle(cli, args):
             f"[yellow]![/yellow] {vuln.get('cve')} - {vuln.get('description', 'N/A')}"
         ),
     )
-    cli.engine.register_callback("on_scan_complete", lambda result: _on_scan_complete(cli, result))
-
     with Progress(
         SpinnerColumn(),
         TextColumn("[progress.description]{task.description}"),
         BarColumn(),
         console=cli.console,
+        transient=True,
     ) as progress:
         task = progress.add_task("[cyan]Scanning...", total=None)
 
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         try:
-            loop.run_until_complete(cli.engine.scan(args.target, scan_config))
+            result = loop.run_until_complete(cli.engine.scan(args.target, scan_config))
         finally:
             loop.close()
 
         progress.update(task, completed=True)
+
+    if not getattr(args, "no_save", False) and result is not None:
+        _persist_scan_result(cli, result)
+
+    _on_scan_complete(cli, result)
 
     report = cli.engine.get_report(args.format)
     cli.console.print(report)
@@ -85,6 +94,19 @@ def handle(cli, args):
     if args.output:
         cli.engine.save_results(args.output)
         cli.console.print(f"[green]Report saved to {args.output}[/green]")
+
+
+def _persist_scan_result(cli, result: Any) -> None:
+    """Persist scan results into Clearwing's SQLite database for `history` and `report`."""
+    try:
+        from ...core.config import clearwing_home
+        from ...data.database import Database
+
+        db_path = cli.config.get("database", "path", default=str(clearwing_home() / "clearwing.db"))
+        db = Database(db_path)
+        db.save_scan_result(result)
+    except Exception:
+        pass
 
 
 def _parse_ports(ports_str: str) -> list:

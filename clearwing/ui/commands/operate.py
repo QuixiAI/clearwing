@@ -92,10 +92,16 @@ def add_parser(subparsers):
 
 def handle(cli, args):
     """Run the autonomous Operator agent."""
-    _log_level_name = "DEBUG" if args.verbose else args.log_level
+    emit_json_early = bool(getattr(args, "json", False))
+    _log_level_name = (
+        "DEBUG"
+        if args.verbose
+        else ("WARNING" if emit_json_early and args.log_level == "INFO" else args.log_level)
+    )
     logging.basicConfig(
         level=getattr(logging, _log_level_name),
         format="%(levelname)s: %(message)s",
+        stream=sys.stderr,
         force=True,
     )
     if args.machine_fd is not None:

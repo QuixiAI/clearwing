@@ -20,6 +20,8 @@ def handle(cli, args):
         )
         return
 
+    import os
+
     from ..web import create_app
 
     app = create_app()
@@ -29,5 +31,16 @@ def handle(cli, args):
         f"Starting server at http://{args.host}:{args.port}\n"
         f"API docs at http://{args.host}:{args.port}/docs"
     )
+    setup_mgr = getattr(app.state, "setup_manager", None)
+    if (
+        setup_mgr is not None
+        and not os.environ.get("CLEARWING_WEB_API_KEY")
+        and not setup_mgr.is_configured
+        and setup_mgr.setup_token
+    ):
+        cli.console.print(
+            f"[bold yellow]First-boot setup token:[/bold yellow] {setup_mgr.setup_token}\n"
+            "[dim]Open System & Auth in the Web UI and enter this one-time token to create an admin login.[/dim]"
+        )
 
     uvicorn.run(app, host=args.host, port=args.port, reload=args.reload)

@@ -52,10 +52,12 @@ def _audit_single_skill(
     meta: dict[str, object] = raw_meta if isinstance(raw_meta, dict) else {}
     mitre_raw = meta.get("mitre_attack") or []
     if isinstance(mitre_raw, str):
-        mitre_raw = [mitre_raw]
+        mitre_raw = [p.strip() for p in mitre_raw.split(",") if p.strip()]
     if isinstance(mitre_raw, list):
-        for mid in mitre_raw:
-            s = str(mid).strip()
+        expanded: list[str] = []
+        for item in mitre_raw:
+            expanded.extend(p.strip() for p in str(item).split(",") if p.strip())
+        for s in expanded:
             if s and not _MITRE_RE.match(s):
                 issues.append(
                     AuditIssue("R-bad-mitre-format", rel, f"invalid MITRE ATT&CK ID: {s!r}", severity="warn")

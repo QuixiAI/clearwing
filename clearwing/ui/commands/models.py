@@ -180,7 +180,25 @@ def _preset_for_endpoint(endpoint) -> ProviderPreset:
         for p in PROVIDER_PRESETS:
             if p.default_base_url and p.default_base_url.rstrip("/") == host:
                 return p
-    # Anthropic-direct (or anything we couldn't match): the Anthropic ladder.
+        # Custom / local OpenAI-compatible endpoint: reflect the active model directly
+        # instead of falling back to Anthropic and emitting phantom API-key warnings.
+        return ProviderPreset(
+            key="custom",
+            display_name="Configured Endpoint",
+            description=f"Custom endpoint at {endpoint.base_url}",
+            docs_url="",
+            default_base_url=endpoint.base_url,
+            default_model=endpoint.model,
+            api_key_env_var=None,
+            is_local=True,
+            is_openai_compat=True,
+            tier_models={
+                "small": endpoint.model,
+                "mid": endpoint.model,
+                "large": endpoint.model,
+            },
+        )
+    # Anthropic-direct: use the Anthropic ladder.
     return preset_by_key("anthropic")
 
 

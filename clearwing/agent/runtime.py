@@ -505,7 +505,12 @@ class NativeAgentGraph:
             active_tools = [
                 t for t in self.native_tools if self.deferred_mcp.is_unlocked(t.name)
             ]
-        if os.environ.get("CLEARWING_TOOL_RAG") in ("1", "true", "yes") and active_tools:
+        tool_rag_env = os.environ.get("CLEARWING_TOOL_RAG", "").strip().lower()
+        tool_rag_enabled = (
+            tool_rag_env in ("1", "true", "yes")
+            or (not tool_rag_env and len(active_tools) > 30)
+        )
+        if tool_rag_enabled and active_tools:
             query_text = ""
             for msg in reversed(messages):
                 c = getattr(msg, "content", None)

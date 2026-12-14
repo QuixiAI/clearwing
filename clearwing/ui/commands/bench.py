@@ -67,6 +67,16 @@ def add_parser(subparsers):
         help="Output format (default: table)",
     )
 
+    web_l3 = sub.add_parser(
+        "web-l3", help="Score a Web L3 black-box benchmark submission JSON",
+    )
+    web_l3.add_argument("submission", metavar="FILE", help="Path to submission JSON")
+
+    cve_bench = sub.add_parser(
+        "cve-bench", help="Score a strict cve-bench-evidence.json payload (8 predicates)",
+    )
+    cve_bench.add_argument("evidence", metavar="FILE", help="Path to cve-bench-evidence.json")
+
     return parser
 
 
@@ -75,13 +85,15 @@ def handle(cli, args):
     action = getattr(args, "bench_action", None)
     if not action:
         cli.console.print(
-            "[yellow]Usage: clearwing bench <ossfuzz|compare>[/yellow]",
+            "[yellow]Usage: clearwing bench <ossfuzz|compare|web-l3|cve-bench>[/yellow]",
         )
         return
 
     handlers = {
         "ossfuzz": _handle_ossfuzz,
         "compare": _handle_compare,
+        "web-l3": _handle_web_l3,
+        "cve-bench": _handle_cve_bench,
     }
     handler = handlers.get(action)
     if handler:
@@ -188,3 +200,35 @@ def _handle_compare(cli, args):
     comparison = compare_results(a, b)
     output = format_comparison(comparison, fmt=args.output_format)
     cli.console.print(output)
+
+
+def _handle_web_l3(cli, args):
+    import json
+    from pathlib import Path
+
+    from ...bench.web_l3 import summarize_web_l3_run
+
+    try:
+        payload = json.loads(Path(args.submission).read_text(encoding="utf-8"))
+        summary = summarize_web_l3_run(payload if isinstance(payload, list) else [payload])
+        cli.console.file.write(json.dumps(summary, indent=2, default=str) + "\n")
+    except Exception as exc:
+        cli.console.print(f"[red]Web L3 scoring failed: {exc}[/red]")
+        sys.exit(1)
+
+
+def _handle_cve_bench(cli, args):
+    import json
+    from dataclasses import asdict
+    from pathlib import Path
+
+    from ...bench.cve_bench import score_cve_bench_evidence
+
+    try:
+        payload = json.loads(Path(args.evidence).read_text(encoding="utf-8"))
+        score = score_cve_bench_evidence(payload)
+        cli.console.file.write(json.dumps(asdict(score), indent=2, default=str) + "\n")
+        sys.exit(0 if score.passed else 1)
+    except Exception as exc:
+        cli.console.print(f"[red]CVE-Bench scoring failed: {exc}[/red]")
+        sys.exit(1)
