@@ -111,11 +111,12 @@ source .venv/bin/activate  # fish: source .venv/bin/activate.fish
 clearwing setup
 
 # Environment check — verifies Python, credentials, Docker daemon,
-# external tools, optional extras, and network reachability
-clearwing doctor
+# external tools, optional extras, and network reachability (--deep adds
+# skills catalog, evidence store, isolation self-test, and role routing)
+clearwing doctor --deep
 
 clearwing --version   # 1.0.0
-clearwing --help
+clearwing --help      # or: python -m clearwing --help
 ```
 
 Or skip the wizard and configure directly:
@@ -162,8 +163,8 @@ sandbox service can set `CLEARWING_SANDBOX_ENDPOINT` to a Unix socket
 ## Quickstart
 
 ```bash
-# Network scan a single target
-clearwing scan 192.168.1.10 -p 22,80,443 --detect-services
+# Network scan a single target (persists to DB for `history` & `report`)
+clearwing scan 192.168.1.10 -p 22,80,443
 
 # Source-code hunt a repo (standard depth — sandboxed LLM hunters,
 # adversarial verifier, mechanism memory, variant loop)
@@ -196,18 +197,25 @@ clearwing remediate run --repo /path/to/project \
     --findings ./results/sourcehunt/sh-example/findings.json \
     --mode report-only
 
-# OSS-Fuzz crash severity benchmark
+# Benchmarks — OSS-Fuzz, Web L3, and CVE-Bench (8 win-condition predicates)
 clearwing bench ossfuzz --corpus-dir ./oss-fuzz-projects --mode standard
+clearwing bench web-l3 ./submission.json
+clearwing bench cve-bench ./cve-bench-evidence.json
+
+# Validate the 329+ Hub/Leaf security skills catalog
+clearwing skill-audit --mode strict
 
 # A/B test whether preprocessing helps or hurts
 clearwing eval preprocessing --project https://github.com/example/project \
     --configs glasswing_minimal,sourcehunt_full --runs 3
 
-# Interactive ReAct chat with the full tool set
+# Interactive Textual TUI (slash commands, live streaming, Ctrl+O transcript,
+# ApprovalScreen allow/deny/redirect) or autonomous operator with JSON output
 clearwing interactive
+clearwing operate --target http://127.0.0.1:8080 --goal "Enumerate endpoints" --json
 
 # Non-interactive CI mode with SARIF output for GitHub Code Scanning
-clearwing ci --config .clearwing.ci.yaml --sarif results.sarif
+clearwing ci --target 192.168.1.10 --output sarif --output-path results.sarif
 ```
 
 See [`docs/quickstart.md`](docs/quickstart.md) for a fuller walkthrough
@@ -327,31 +335,54 @@ and self-hosted provider configuration.
 Clearwing pairs its scanning and source-hunting engines with production-grade
 execution isolation, evidence integrity, and operator controls:
 
-- **LLM reliability & cache efficiency** (`clearwing/llm/`, `clearwing/observability/`):
+- **LLM reliability, catalog & cache efficiency** (`clearwing/llm/`, `clearwing/providers/`, `clearwing/observability/`):
   process-wide `LLMPool` failover with SQLite-persisted circuit breakers,
   safe-window streaming failover, context-window filtering, health-neutral
-  safety-refusal failover, endpoint-specific prompt-cache affinity with HTTP 410
-  binding recovery, `DynamicBoundary` static/dynamic prompt splitting, and
-  always-on size-only `llm_context` telemetry with pro-rata token attribution.
-- **Runtime guardrails & intercept engine** (`clearwing/safety/intercept/`, `clearwing/agent/`):
-  deterministic `FailLoopDetector` / `PollLoopDetector`, symlink-safe
-  `ToolOutputSpiller`, nonce-framed `DataEnvelope` untrusted-output boundaries,
-  `[Clearwing platform control, not target defense]` anti-evasion framing,
-  priority-ordered `DENY > ASK > ALLOW` rules with sticky `human_only` asks and
+  safety-refusal failover, Pydantic-validated model catalog (`catalog.json`)
+  with context-tiered pricing and 3-axis runtime routing (`Tier × AuthMethod × Profile`),
+  fail-closed unpriced-fallback spend validation, `$0` local-model tracking,
+  endpoint-specific prompt-cache affinity with HTTP 410 binding recovery,
+  `DynamicBoundary` static/dynamic prompt splitting, Claude 4.x lexical
+  compatibility shim, auto-enabled `ToolRAGProjector`, and always-on size-only
+  `llm_context` telemetry with pro-rata token attribution.
+- **Runtime guardrails, budgets & intercept engine** (`clearwing/safety/intercept/`, `clearwing/agent/`, `clearwing/core/`):
+  deterministic `FailLoopDetector` / `PollLoopDetector`, `SubagentCircuitBreaker`,
+  graceful 100%-budget tool stripping & 90% subagent spend cutoff, symlink-safe
+  `ToolOutputSpiller`, nonce-framed `DataEnvelope` with ZWSP LLM special-token
+  neutralization and forensic quarantine ledger, `[Clearwing platform control, not target defense]`
+  anti-evasion framing, priority-ordered `DENY > ASK > ALLOW` rules with
+  `allow`/`deny`/`redirect` operator decisions, sticky `human_only` asks and
   Turbo mode, Bash AST compound-command matching with `ALWAYS_ALLOW_DENYLIST`,
   8-axis closed-question LLM judge, dial-time `PinnedDialer` + `RedirectCheck`,
-  pre-mutation baseline gate & per-host mutation leases, and origin-pinned
+  pre-mutation baseline gate & per-host mutation leases, ordered `MiddlewareSlot`s
+  with additive-only `SafetyRegistry` + `HostIntegration` seam, and origin-pinned
   assessment User-Agent with offline WAF log corroboration (`scripts/assessment_waf_check.py`).
-- **Hardened sandboxes & egress containment** (`clearwing/sandbox/`, `deploy/egress-guard/`):
+- **Hardened sandboxes, tmux & egress containment** (`clearwing/sandbox/`, `deploy/egress-guard/`):
   per-task `internal: true` networks behind a DNS-pinning HTTP/SOCKS5 egress
   proxy with dynamic Docker bridge/gateway + NAT64 `Never`-CIDRs and
-  worker-unreadable JSONL audit logs, bearer-authenticated runner separation
-  (`CLEARWING_SANDBOX_MODE=required`), `/proc` UID-scan kill-switch +
-  captured-ID timeout teardown, strict exec env/argv validation + read-only
-  `PYTHONPYCACHEPREFIX`, Kubernetes per-task `NetworkPolicy` with 4 active CNI
-  enforcement probes, bounded SOCKS5 `nmap` shim, opt-in `dnsmasq`/`ipset`
-  `DOCKER-USER` firewall overlay, startup isolation self-test, and
+  worker-unreadable JSONL audit logs, born-confined RoE policy compiler with
+  fail-closed disjointness proofs & TOCTOU admission checks, dedicated
+  zero-workspace public-web OSINT policy with WAF detection and 2-strike route
+  learning, tamper-proof persistent tmux watchdogs (`@cw_completion`, adaptive
+  backoff, auto-backgrounding, scanner line folding, push `<system-reminder>`
+  diffs), bearer-authenticated runner separation (`CLEARWING_SANDBOX_MODE=required`)
+  with async `202 Accepted` OpsControl workload profiles, `tini` init, bounded
+  graceful shutdown, `/proc` UID-scan kill-switch + captured-ID timeout teardown,
+  strict exec env/argv validation + read-only `PYTHONPYCACHEPREFIX`, Kubernetes
+  per-task `NetworkPolicy` with 4 active CNI enforcement probes, bounded SOCKS5
+  `nmap` shim, opt-in `dnsmasq`/`ipset` `DOCKER-USER` firewall overlay, startup
+  isolation self-test, 33-action provider-neutral browser contract, and
   `scrub_secret_env()`.
+- **Skills catalog, epistemics, OPPLAN DAG & CTEM** (`clearwing/core/skills/`, `clearwing/findings/`, `clearwing/evidence/`, `clearwing/agent/`):
+  329+ Hub/Leaf security playbooks indexed by a zero-Neo4j SQLite FTS5 +
+  optional vector RRF `SkillIndex` (trigger-metadata only) with typed skill
+  relations, post-resolution role ACLs, `CapabilityContract`s, `clearwing skill-audit`,
+  and retrieval evaluation harness; finding epistemics (`counterevidence`,
+  computed-only CVSS 3.1, role-based verifier-verdict immutability), 3-way
+  negative-control evidence gate (`O_NOFOLLOW`) & hash-chained custody manifest,
+  versioned OPPLAN DAG with `blocked_by`/`any_of`/`required_fact_ids` and
+  `revoke_plan_fact`, RoE time-window enforcement, `FinishGate`, atomic workflow
+  snapshots, and incremental CTEM delta (`NEW`/`RESOLVED`/`UNCHANGED`/`REGRESSED`).
 - **Traffic recording, evidence & wordlists** (`clearwing/traffic/`, `clearwing/evidence/`, `extension/`, `clearwing/wordlists/`):
   `O_NOFOLLOW` local MITM CA, SQLite WAL + content-addressed blob spilling +
   crash-safe async contentless FTS5 trigram search, WS/SSE capture, HAR 1.2
@@ -363,21 +394,27 @@ execution isolation, evidence integrity, and operator controls:
   extension, immutable `fsync`'d HTTP evidence store with offline `md-zip`
   verifier, and curated offline micro-wordlists + SHA-256-pinned fetcher
   (`scripts/fetch_wordlists.py`).
-- **Exploration rigor, knowledge & RSI** (`clearwing/data/`, `clearwing/knowledge/`, `clearwing/mcp/`, `clearwing/ghidra/`):
+- **Exploration rigor, knowledge, MCP & optional Rust acceleration** (`clearwing/data/`, `clearwing/knowledge/`, `clearwing/mcp/`, `clearwing/ghidra/`, `crates/`):
   SQLite-backed `ExplorationGraph` anchored to assets, host/lineage worker
   projection, shared worker trace search, cold-graph compaction, hierarchical
   wrap-up budgets, Active-SLAM `CoverageFrontier`, 5-point `DiscoveryGate`,
   `HypothesisStore`, `CapabilityLedger`, `RetesterAgent`, deterministic
   evidence-gated RSI Loop B lessons (`CLEARWING_RSI_LESSONS=off|shadow|inject`)
-  governed by [`docs/rsi-contract.md`](docs/rsi-contract.md), embedded offline
-  MITRE ATT&CK / OWASP WSTG / MITRE CWE knowledge pack, containerized stdio MCP
-  via admin-only profiles, SSRF-hardened Streamable HTTP/SSE remote MCP client,
-  and an opt-in zero-egress Ghidra REST sidecar (`deploy/docker-compose.ghidra.yml`).
-- **Operator console, remote control & durable storage** (`clearwing/ui/web/`, `clearwing/chatbridge/`, `clearwing/notify/`, `clearwing/archive/`):
-  fail-closed permission-registered FastAPI routes, HS256 JWT + first-boot
-  setup token + login rate limiting, `img-src 'self' data: blob:` CSP,
-  header-only `fetch` SSE with `Last-Event-ID` cursor catch-up and
-  `ActivityOutbox`, Asset DSL search, `@[kind#id]` mentions, `/btw`
+  with 3-layer session-stable trajectory redaction (`trajectory_redact.py`),
+  embedded offline MITRE ATT&CK / OWASP WSTG / MITRE CWE knowledge pack,
+  engagement control-plane MCP server (fail-closed non-loopback bind guards,
+  asymmetric-only `RS*`/`ES*` JWT, workspace pinning, SARIF 2.1.0), containerized
+  stdio & SSRF-hardened remote MCP clients, optional Rust sharded taint
+  prefilter (`crates/clearwing-taint-prefilter`), and an opt-in zero-egress
+  Ghidra REST sidecar (`deploy/docker-compose.ghidra.yml`).
+- **Operator TUI, Web console, remote control & durable storage** (`clearwing/ui/tui/`, `clearwing/ui/web/`, `clearwing/chatbridge/`, `clearwing/notify/`, `clearwing/archive/`):
+  Textual TUI with slash commands, live token streaming, 3-tier run control
+  (`Ctrl+C`/`Esc`), `ApprovalScreen` (`allow`/`deny`/`redirect`), Prompt vs
+  `Ctrl+O` Transcript toggle, and persisted history; fail-closed FastAPI console
+  with HS256 JWT + printed first-boot setup token + `sessionStorage` persistence
+  + dynamic post-setup unlock, header-only `fetch` SSE with `Last-Event-ID`
+  single-shot cursor recovery and `ActivityOutbox`, live Pause/Resume/Cancel and
+  Send/Allow/Deny controls, Asset DSL search, `@[kind#id]` mentions, `/btw`
   side-questions, detached worker steering, opt-in shared browser CAPTCHA/2FA
   takeover, inbound Telegram ChatBridge with single-use SHA-256 approval nonces,
   7-channel reliable notification engine with dial-time SSRF guard and digest
@@ -445,6 +482,10 @@ mypy --follow-imports=silent \
   clearwing/capabilities.py \
   clearwing/agent/tools \
   clearwing/core
+# Optional: build the Rust sharded taint prefilter
+cargo build --release --manifest-path crates/clearwing-taint-prefilter/Cargo.toml
+# Optional: run Semgrep security invariants
+semgrep --config .semgrep/clearwing-rules.yml clearwing/
 python -m mkdocs serve --dev-addr 127.0.0.1:8000
 ```
 
